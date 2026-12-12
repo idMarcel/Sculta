@@ -5,6 +5,7 @@ use crate::analytic::{AnalyticSurface, SurfaceRef, MIN_ANALYTIC_CURVED_SEGS};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use smallvec::smallvec;
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 /// Axis-aligned box centered at the origin with dimensions (sx, sy, sz).
@@ -263,6 +264,108 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
     m
 }
 
+/// Maximum subdivision level of [`make_icosphere`]: 20 * 4^5 = 20,480 faces.
+pub const MAX_ICOSPHERE_SUBDIV: usize = 5;
+
+/// Number of triangles an icosphere at `subdiv` has: 20 * 4^subdiv.
+pub fn icosphere_face_count(subdiv: usize) -> usize {
+    20usize.saturating_mul(4usize.saturating_pow(subdiv.min(31) as u32))
+}
+
+/// Icosphere centered at the origin: the 12 vertices and 20 faces of an icosahedron, each triangle
+/// split into four per subdivision level with the new vertices pushed out to the radius.
+pub fn make_icosphere(radius: f64, subdiv: usize, op_id: u32) -> PolyMesh {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return PolyMesh::new();
+    }
+    let subdiv = subdiv.min(MAX_ICOSPHERE_SUBDIV);
+    let t = (1.0 + 5.0_f64.sqrt()) * 0.5;
+    let mut verts = vec![
+        Vec3::new(-1.0, t, 0.0),
+        Vec3::new(1.0, t, 0.0),
+        Vec3::new(-1.0, -t, 0.0),
+        Vec3::new(1.0, -t, 0.0),
+        Vec3::new(0.0, -1.0, t),
+        Vec3::new(0.0, 1.0, t),
+        Vec3::new(0.0, -1.0, -t),
+        Vec3::new(0.0, 1.0, -t),
+        Vec3::new(t, 0.0, -1.0),
+        Vec3::new(t, 0.0, 1.0),
+        Vec3::new(-t, 0.0, -1.0),
+        Vec3::new(-t, 0.0, 1.0),
+    ];
+    for v in &mut verts {
+        *v = v.normalized() * radius;
+    }
+    let mut faces: Vec<[usize; 3]> = vec![
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    for _ in 0..subdiv {
+        let mut mids: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut next = Vec::with_capacity(faces.len() * 4);
+        for tri in &faces {
+            let mut mid = [0usize; 3];
+            for k in 0..3 {
+                let a = tri[k];
+                let b = tri[(k + 1) % 3];
+                let key = if a < b { (a, b) } else { (b, a) };
+                mid[k] = *mids.entry(key).or_insert_with(|| {
+                    verts.push((verts[a] + verts[b]).normalized() * radius);
+                    verts.len() - 1
+                });
+            }
+            let [ab, bc, ca] = mid;
+            next.push([tri[0], ab, ca]);
+            next.push([tri[1], bc, ab]);
+            next.push([tri[2], ca, bc]);
+            next.push([ab, bc, ca]);
+        }
+        faces = next;
+    }
+    let mut m = PolyMesh::new();
+    for &v in &verts {
+        m.add_vert(v);
+    }
+    for tri in &faces {
+        m.add_face(
+            smallvec![tri[0], tri[1], tri[2]],
+            op_id,
+            Some("surface"),
+        );
+    }
+    m.ensure_outward_winding();
+    if subdiv >= 2 {
+        let sid = m.add_surface(AnalyticSurface::sphere(Vec3::ZERO, radius));
+        let sr = SurfaceRef::new(sid, true);
+        for f in &mut m.faces {
+            f.surface = Some(sr);
+        }
+    }
+    if m.faces.len() >= 64 {
+        m.add_certificates(true, true);
+    }
+    m
+}
+
 /// A solid ring needs a positive inner radius. With equal radii the tube
 /// pinches on the axis, and with a larger minor radius it intersects itself.
 pub fn validate_torus_radii(major: f64, minor: f64) -> Result<(), String> {
@@ -323,9 +426,55 @@ pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usi
     m
 }
 
-/// Revolve a 2D (radius, z) profile around the Z axis to form a watertight solid of revolution.
-/// If the first or last point has radius > 0, it is automatically closed to the Z axis at that Z.
+/// Detect an open outline that could be a ring cross-section (#535). Use the
+/// same validated, deduplicated points as the mesh builder, before adding poles.
+fn revolve_fill_warning(pts: &[(f64, f64)]) -> Option<String> {
+    let (&(r0, z0), middle) = pts.split_first()?;
+    let (&(r1, z1), middle) = middle.split_last()?;
+    if middle.is_empty() || r0 <= 1e-7 || r1 <= 1e-7 || z0 == z1 {
+        return None;
+    }
+
+    // The ends must span the full height (a cup only fills its floor). Within
+    // that span a straight closing edge cuts or touches the profile if its
+    // intermediate vertices change sides or land on the edge. Check just this
+    // new edge in linear time, using local differences for translated profiles.
+    let mut side = None;
+    for &(r, z) in middle {
+        let t = (z - z0) / (z1 - z0);
+        if r <= 1e-7 || !(0.0..=1.0).contains(&t) {
+            return None;
+        }
+        let dr = r - r0;
+        let closing_dr = (r1 - r0) * t;
+        let delta = dr - closing_dr;
+        if delta.abs() <= 1e-12 * dr.abs().max(closing_dr.abs()) {
+            return None;
+        }
+        let positive = delta > 0.0;
+        if side.is_some_and(|prev| prev != positive) {
+            return None;
+        }
+        side = Some(positive);
+    }
+    Some(format!(
+        "The open revolve profile never reaches r=0, so both ends were joined to the axis. \
+         For a hollow ring, end the profile on its first point ({r0}, {z0})."
+    ))
+}
+
+/// Revolve a (radius, z) profile around Z. Open profiles close to the axis.
+/// Repeat the first point to revolve a closed loop with a hollow centre.
 pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<PolyMesh, String> {
+    make_revolve_with_warning(profile, segs, op_id).map(|(mesh, _)| mesh)
+}
+
+/// Like [`make_revolve`], with guidance when an open outline fills the centre.
+pub fn make_revolve_with_warning(
+    profile: &[(f64, f64)],
+    segs: usize,
+    op_id: u32,
+) -> Result<(PolyMesh, Option<String>), String> {
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());
     }
@@ -354,6 +503,7 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     }
     let last = *pts.last().expect("revolve profile has at least 2 points");
     let closed_loop = (pts[0].0 - last.0).hypot(pts[0].1 - last.1) < 1e-7;
+    let warning = if closed_loop { None } else { revolve_fill_warning(&pts) };
     if closed_loop {
         pts.pop();
     } else {
@@ -456,7 +606,7 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
             }
         }
     }
-    Ok(m)
+    Ok((m, warning))
 }
 
 /// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames and miter

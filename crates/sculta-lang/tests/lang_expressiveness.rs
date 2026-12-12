@@ -111,6 +111,16 @@ reg = extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)], 0, 1)
 }
 
 #[test]
+fn at_count_over_the_cap_points_to_inst_which_places_the_same_copies() {
+    let pts = (0..513).map(|i| format!("({i}, 0, 0)")).collect::<Vec<_>>().join(", ");
+    let mut s = Scene::new();
+    let err = eval_script(&mut s, Dialect::Pipe, &format!("p = box(0.5, 0.5, 0.5, at=[{pts}])")).unwrap_err();
+    assert!(err.contains("count 513 exceeds limit (512)") && err.contains("inst(shape, at=[...])"), "err={err}");
+    let (_, obs) = eval_strict(&format!("p = inst(box(0.5, 0.5, 0.5), at=[{pts}], name=\"b\")"));
+    assert!(obs.text.contains("insts=513"), "{}", obs.text);
+}
+
+#[test]
 fn test_parametric_def_macros() {
     let (s, _) = eval_strict(
         r#"
@@ -818,7 +828,7 @@ fn test_low_poly_torus_revolve_pipe() {
     assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
     // Five-sided: the rim ring has exactly 5 vertices at z = 1.
     assert_eq!(m.verts.iter().filter(|v| (v.z - 1.0).abs() < 1e-9 && v.x.hypot(v.y) > 0.5).count(), 5);
-    let (s, obs) = eval_strict("ring2 = revolve([(2, 0), (2.5, 0), (2.5, 0.3), (2, 0.3)], segs=3)");
+    let (s, obs) = eval_strict("ring2 = revolve([(2, 0), (2.5, 0), (2.5, 0.3), (2, 0.3), (2, 0)], segs=3)");
     assert!(obs.warnings.is_empty(), "unexpected warnings: {:?}", obs.warnings);
     let inv = MeshInvariants::compute(s.get_part("ring2").unwrap());
     assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && inv.volume > 0.0);

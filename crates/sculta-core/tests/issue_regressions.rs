@@ -1085,6 +1085,17 @@ fn issue_281_gear_shell_top_tear() {
 }
 
 #[test]
+fn stl_over_face_budget_says_too_many_triangles() {
+    // A valid binary STL one triangle over the import budget must name the budget,
+    // not claim the file is neither binary nor ASCII.
+    let n: usize = 200_001;
+    let mut bytes = vec![0u8; 84 + n * 50];
+    bytes[80..84].copy_from_slice(&(n as u32).to_le_bytes());
+    let err = sculta_core::import::read_stl_bytes(&bytes).unwrap_err();
+    assert!(err.contains("max face budget") && err.contains("200001"), "{err}");
+}
+
+#[test]
 fn issue_398_loft_preserves_profile_corners() {
     use sculta_core::ops::bevel_edges;
     use sculta_core::primitives::{make_extrude_2d, make_loft};

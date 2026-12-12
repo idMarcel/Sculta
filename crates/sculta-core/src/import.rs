@@ -136,7 +136,14 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     // Check binary STL exact length match
     if bytes.len() >= 84 {
         let n_tris = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
-        if n_tris > 0 && n_tris <= MAX_IMPORT_FACES && 84 + n_tris * 50 == bytes.len() {
+        // A header count can overflow a 32-bit byte length. Verify the exact
+        // binary layout before reporting the face limit or allocating a mesh.
+        if n_tris > 0 && 84 + (n_tris as u64) * 50 == bytes.len() as u64 {
+            if n_tris > MAX_IMPORT_FACES {
+                return Err(format!(
+                    "STL exceeds max face budget ({MAX_IMPORT_FACES}). Got {n_tris} triangles"
+                ));
+            }
             let mut mesh = PolyMesh::new();
             let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::with_capacity(n_tris);
             for i in 0..n_tris {
@@ -169,35 +176,54 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "STL is neither valid binary nor UTF-8 ASCII".to_string())?;
     let mut mesh = PolyMesh::new();
     let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
-    let mut cur = Vec::with_capacity(3);
+    // Defer welding until a complete facet closes. Never borrow vertices
+    // from the next facet to complete a truncated triangle.
+    let mut facet: Option<SmallVec<[Vec3; 3]>> = None;
     let mut face_count = 0;
     for line in text.lines() {
-        let l = line.trim();
-        if let Some(rest) = l.strip_prefix("vertex") {
-            let mut nums = rest.split_whitespace();
+        let mut nums = line.split_whitespace();
+        let Some(keyword) = nums.next() else { continue };
+        if keyword.eq_ignore_ascii_case("facet") {
+            if facet.is_some() {
+                return Err("ASCII STL facet is missing endfacet".into());
+            }
+            facet = Some(SmallVec::new());
+        } else if keyword.eq_ignore_ascii_case("vertex") {
+            let vertices = facet.as_mut().ok_or("ASCII STL vertex outside facet")?;
+            if vertices.len() == 3 {
+                return Err("ASCII STL facet must contain three vertices".into());
+            }
             let x: f64 = nums.next().ok_or("ASCII STL vertex x")?.parse().map_err(|e| format!("STL x: {e}"))?;
             let y: f64 = nums.next().ok_or("ASCII STL vertex y")?.parse().map_err(|e| format!("STL y: {e}"))?;
             let z: f64 = nums.next().ok_or("ASCII STL vertex z")?.parse().map_err(|e| format!("STL z: {e}"))?;
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 return Err("ASCII STL contains non-finite vertex".into());
             }
-            let p = Vec3::new(x, y, z);
-            cur.push(p);
-            if cur.len() == 3 {
-                if face_count >= MAX_IMPORT_FACES {
-                    return Err(format!("STL exceeds max face budget ({MAX_IMPORT_FACES})"));
-                }
-                face_count += 1;
-                let mut tri = [0usize; 3];
-                for (slot, &p) in tri.iter_mut().zip(&cur) {
-                    *slot = *weld.entry(exact_position_key(p)).or_insert_with(|| mesh.add_vert(p));
-                }
-                if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                    mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
-                }
-                cur.clear();
+            vertices.push(Vec3::new(x, y, z));
+        } else if keyword.eq_ignore_ascii_case("endfacet") {
+            let vertices = facet.take().ok_or("ASCII STL endfacet without facet")?;
+            if vertices.len() != 3 {
+                return Err("ASCII STL facet must contain three vertices".into());
             }
+            if face_count >= MAX_IMPORT_FACES {
+                return Err(format!("STL exceeds max face budget ({MAX_IMPORT_FACES})"));
+            }
+            face_count += 1;
+            let mut tri = [0usize; 3];
+            for (slot, &p) in tri.iter_mut().zip(&vertices) {
+                *slot = *weld.entry(exact_position_key(p)).or_insert_with(|| mesh.add_vert(p));
+            }
+            if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
+            }
+        } else if facet.is_some()
+            && (keyword.eq_ignore_ascii_case("solid") || keyword.eq_ignore_ascii_case("endsolid"))
+        {
+            return Err("ASCII STL facet is missing endfacet".into());
         }
+    }
+    if facet.is_some() {
+        return Err("ASCII STL facet is missing endfacet".into());
     }
     if mesh.faces.is_empty() {
         return Err("STL contained no valid triangles".into());
@@ -405,7 +431,7 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
 
 /// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
 pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
-    read_glb_geometry(bytes, yup_override, false)?
+    read_glb_geometry(bytes, yup_override, false, None)?
         .pop()
         .map(|(_, _, mesh)| mesh)
         .ok_or_else(|| "GLB contained no triangle meshes".into())
@@ -423,7 +449,7 @@ pub fn read_glb_parts_with_groups(
     bytes: &[u8],
     yup_override: Option<bool>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-    read_glb_geometry(bytes, yup_override, true)
+    read_glb_geometry(bytes, yup_override, true, None)
 }
 
 fn is_helper_node(name: &str) -> bool {
@@ -562,10 +588,35 @@ fn read_texture(
     Some(Texture { name, mime, data, sampler })
 }
 
-fn read_glb_geometry(
+pub(crate) type GroupFrames = std::collections::BTreeMap<String, crate::instancing::Trs>;
+
+fn rigid_frame(m: [[f64; 4]; 4], yup: bool) -> Option<crate::instancing::Trs> {
+    if m[3] != [0., 0., 0., 1.] {
+        return None;
+    }
+    let linear = std::array::from_fn(|i| [m[i][0], m[i][1], m[i][2]]);
+    let t = Vec3::new(m[0][3], m[1][3], m[2][3]);
+    let mut frame = crate::instancing::Trs::from_mat3_translation(linear, t)?;
+    // Check the original columns before accepting the orthonormalized rotation.
+    if linear.iter().flatten().zip(frame.rotation_mat3().iter().flatten())
+        .any(|(a, b)| (a - b).abs() > 1e-6) {
+        return None;
+    }
+    frame.scale = [1.; 3];
+    if yup {
+        // Inverse of Trs::to_gltf_space, including the quaternion vector part.
+        let [x, y, z, w] = frame.rotation;
+        frame.rotation = [x, -z, y, w];
+        frame.translation = [t.x, -t.z, t.y];
+    }
+    Some(frame)
+}
+
+pub(crate) fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
     separate_parts: bool,
+    mut frames: Option<&mut GroupFrames>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
@@ -603,6 +654,17 @@ fn read_glb_geometry(
     let json_bytes = json_slice.ok_or("GLB missing JSON chunk")?;
     let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
     let gltf: Value = serde_json::from_slice(json_bytes).map_err(|e| format!("GLB JSON parse: {e}"))?;
+    // Optional compression can coexist with uncompressed fallback data.
+    if let Some(required) = gltf.get("extensionsRequired").and_then(Value::as_array) {
+        for name in required.iter().filter_map(Value::as_str) {
+            if matches!(name, "KHR_draco_mesh_compression" | "EXT_meshopt_compression") {
+                return Err(format!(
+                    "GLB requires glTF extension '{name}', which this importer cannot decode. \
+                     Write an uncompressed copy first with `gltf-transform copy in.glb out.glb`."
+                ));
+            }
+        }
+    }
 
     // Determine whether to convert glTF Y-up -> Sculta Z-up: (x, y, z) -> (x, -z, y).
     // Standard glTF 2.0 is strictly Y-up; legacy sculta-core 0.2/0.4 GLBs without `asset.extras.sculta_yup`
@@ -635,6 +697,8 @@ fn read_glb_geometry(
     // Share parent links across siblings and GPU instances. Only build a path
     // string when we actually return a named part.
     let mut ancestors: Vec<(&str, Option<usize>)> = Vec::new();
+    // Indexed by the same parent links as ancestors, allocated only on opt-in.
+    let mut frame_paths: Vec<String> = Vec::new();
     let mut path_budget = MAX_IMPORT_BYTES;
     let active_scene_idx = gltf.get("scene").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let active_scene = gltf
@@ -679,6 +743,9 @@ fn read_glb_geometry(
         const MAX_GLB_MESH_INSTANCES: usize = 4_096;
         let mut visits = 0usize;
         while let Some((ni, parent_m, depth, group)) = stack.pop() {
+            if frames.is_some() && depth > 64 {
+                return Err("group frame nesting exceeds 64".into());
+            }
             if depth > 64 || ni >= nodes.len() {
                 continue;
             }
@@ -687,6 +754,9 @@ fn read_glb_geometry(
                 return Err(format!(
                     "GLB node hierarchy exceeds max traversal budget ({MAX_GLB_NODE_VISITS}; possible cycle or DAG blowup)"
                 ));
+            }
+            if frames.is_some() && nodes[ni]["extensions"].get("EXT_mesh_gpu_instancing").is_some() {
+                return Err("frames=true does not support GPU instancing".into());
             }
             let local = node_local_matrix(&nodes[ni]);
             let world = mat4_mul(&parent_m, &local);
@@ -709,6 +779,27 @@ fn read_glb_geometry(
                 }
             }
             if let Some(ch) = nodes[ni].get("children").and_then(|v| v.as_array()) {
+                if ch.is_empty() {
+                    continue;
+                }
+                if let Some(map) = frames.as_deref_mut() {
+                    let segment = nodes[ni]["name"].as_str().map(str::trim)
+                        .filter(|n| !n.is_empty() && !n.contains('/'))
+                        .ok_or("frames=true needs named parents without '/'")?;
+                    if nodes[ni].get("mesh").is_some() {
+                        return Err("frames=true needs mesh-free parents".into());
+                    }
+                    let prefix = group.map_or("", |i: usize| frame_paths[i].as_str());
+                    path_budget = path_budget.checked_sub(prefix.len() + 1 + segment.len())
+                        .ok_or("GLB group frames exceed the import size budget")?;
+                    let path = if prefix.is_empty() { segment.to_owned() } else { format!("{prefix}/{segment}") };
+                    let frame = rigid_frame(world, convert_yup)
+                        .ok_or_else(|| format!("frames=true requires a rigid transform on '{path}'"))?;
+                    if map.insert(path.clone(), frame).is_some() {
+                        return Err(format!("ambiguous group frame '{path}'"));
+                    }
+                    frame_paths.push(path);
+                }
                 let child_group = match nodes[ni].get("name").and_then(Value::as_str).map(str::trim) {
                     Some(own) if separate_parts && !own.is_empty() => {
                         ancestors.push((own, group));
@@ -1125,12 +1216,16 @@ pub fn read_glb_parts_with_groups_file(
     path: &Path,
     yup: Option<bool>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
+    read_glb_parts_with_groups(&read_glb_file(path)?, yup)
+}
+
+pub(crate) fn read_glb_file(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut bytes)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    read_glb_parts_with_groups(&bytes, yup)
+    Ok(bytes)
 }
 
 /// Convert named static geometry into the explicit boolean union of its solids.
@@ -1184,13 +1279,26 @@ pub fn union_glb_parts(parts: Vec<(String, PolyMesh)>) -> Result<PolyMesh, Strin
     operands.try_fold(first, |out, shell| boolean_op(&out, &shell, BoolOp::Union, None, 0))
 }
 
+pub(crate) fn step_import_hint(ext: &str) -> Option<String> {
+    let ext = ext.to_ascii_lowercase();
+    matches!(ext.as_str(), "step" | "stp").then(|| format!(
+        "Convert STEP with the optional CLI `sculta-cad import-step part.{ext} --out part.glb`"
+    ))
+}
+
 /// Import mesh bytes by format extension (`glb`, `obj`, `stl`) with optional `yup` override for `.glb`.
 pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => read_glb_bytes_with_opts(bytes, yup),
         "obj" => read_obj_bytes(bytes),
         "stl" => read_stl_bytes(bytes),
-        other => Err(format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)")),
+        other => {
+            let mut error = format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)");
+            if let Some(hint) = step_import_hint(other) {
+                error.push_str(&format!(". {hint}, then use load(\"part.glb\")"));
+            }
+            Err(error)
+        }
     }
 }
 

@@ -338,6 +338,9 @@ pub fn bevel_edges_with_warning(
     segments: usize,
     op_id: u32,
 ) -> Result<(PolyMesh, Option<String>), String> {
+    if !width.is_finite() || width <= 0.0 {
+        return Err(format!("bevel: width must be finite and > 0 (got {width})"));
+    }
     let (out, warning) = bevel_edges_unchecked(mesh, sel, width, segments, op_id)?;
     // Never trade a closed solid for an open or non-manifold one. When the edges leave
     // almost no room (the width collapses to ~0), the chamfer can tear the surface instead.
@@ -3152,7 +3155,7 @@ pub fn array_radial(
 }
 
 /// Topology-preserving Quadric Error Metric (QEM) mesh decimation with Edelsbrunner Link-Condition.
-/// Reduces face count toward `target_ratio` (in `(0.05..=1.0]`) or `target_faces` while keeping
+/// Reduces face count toward `target_ratio` (in `(0, 1]`, with a 5% floor) or `target_faces` while keeping
 /// watertight manifold solids watertight (`NM=0`) and preventing normal flips. On inputs
 /// cleared by the strict self-intersection check, only return a cleared simplification.
 pub fn decimate_mesh(
@@ -3164,12 +3167,12 @@ pub fn decimate_mesh(
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("decimate: empty mesh".into());
     }
-    if !target_ratio.is_finite() || target_ratio <= 0.0 {
+    if !target_ratio.is_finite() || target_ratio <= 0.0 || target_ratio > 1.0 {
         return Err(format!(
-            "decimate: ratio must be finite and > 0 (got {target_ratio})"
+            "decimate: ratio must be finite and in (0, 1] (got {target_ratio}). Use faces= for an absolute target."
         ));
     }
-    let ratio = target_ratio.clamp(0.05, 1.0);
+    let ratio = target_ratio.max(0.05);
     let mut tris = decimation_triangles(mesh);
     let orig_tris = tris.len();
     let mut goal = target_faces

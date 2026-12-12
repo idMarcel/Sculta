@@ -7,6 +7,7 @@
 //!   call  := ID '(' [arg (',' arg)*] ')'
 //!   arg   := [ID '='] expr
 
+use crate::pipe_expr;
 use sculta_core::boolean::BoolOp;
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::selector::{EdgeSelector, FaceSelector};
@@ -40,6 +41,7 @@ enum Tok {
     Star,
     Percent,
     Slash,
+    SlashSlash,
     Newline,
     Eof,
 }
@@ -62,6 +64,7 @@ impl Tok {
             Tok::Star => "'*'".into(),
             Tok::Percent => "'%'".into(),
             Tok::Slash => "'/'".into(),
+            Tok::SlashSlash => "'//'".into(),
             Tok::Newline => "end of line".into(),
             Tok::Eof => "end of input".into(),
         }
@@ -165,12 +168,34 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 i += 1;
             }
             '/' => {
-                out.push((Tok::Slash, line));
-                i += 1;
+                if i + 1 < chars.len() && chars[i + 1] == '/' {
+                    if depth == 0 && matches!(out.last(), None | Some((Tok::Newline, _))) {
+                        return Err(pipe_expr::line_comment_error(line));
+                    }
+                    out.push((Tok::SlashSlash, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Slash, line));
+                    i += 1;
+                }
             }
             '%' => {
                 out.push((Tok::Percent, line));
                 i += 1;
+            }
+            ':' if depth == 0 => {
+                let start = out
+                    .iter()
+                    .rposition(|(t, _)| matches!(t, Tok::Newline))
+                    .map_or(0, |p| p + 1);
+                if matches!(
+                    out.get(start..start + 3),
+                    Some([(Tok::Ident(f), _), (Tok::Ident(_), _), (Tok::Ident(inkw), _)])
+                        if f == "for" && inkw == "in"
+                ) {
+                    return Err(pipe_expr::statement_for_error(line));
+                }
+                return Err(format!("line {line}: unexpected character ':'"));
             }
             ';' => {
                 out.push((Tok::Newline, line));
@@ -178,17 +203,21 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             }
             '"' | '\'' => {
                 let q = c;
+                let start_line = line;
                 i += 1;
                 let mut s = String::new();
                 while i < chars.len() && chars[i] != q {
+                    if chars[i] == '\n' {
+                        line += 1;
+                    }
                     s.push(chars[i]);
                     i += 1;
                 }
                 if i >= chars.len() {
-                    return Err(format!("line {line}: unterminated string literal"));
+                    return Err(format!("line {start_line}: unterminated string literal"));
                 }
                 i += 1;
-                out.push((Tok::Str(s), line));
+                out.push((Tok::Str(s), start_line));
             }
             c if c.is_ascii_digit()
                 || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) =>
@@ -233,10 +262,12 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
 }
 
 #[derive(Debug, Clone)]
-enum Val {
+pub(crate) enum Val {
     Num(f64),
     Bool(bool),
     Str(String),
+    /// A selector is string-like, but numeric errors should distinguish x from "x".
+    BareAxis(String),
     List(Vec<Val>),
     /// Shared with the scene part and the variable it came from, so reading a part into a
     /// boolean costs no copy of its mesh.
@@ -244,9 +275,12 @@ enum Val {
 }
 
 impl Val {
-    fn as_num(&self, ctx: &str) -> Result<f64, String> {
+    pub(crate) fn as_num(&self, ctx: &str) -> Result<f64, String> {
         match self {
             Val::Num(n) => Ok(*n),
+            Val::BareAxis(s) => Err(format!(
+                "{ctx}: expected number, got axis name '{s}' (assign a number to '{s}' before use)"
+            )),
             _ => Err(format!("{ctx}: expected number")),
         }
     }
@@ -259,8 +293,23 @@ impl Val {
     }
     fn as_str(&self, ctx: &str) -> Result<&str, String> {
         match self {
-            Val::Str(s) => Ok(s.as_str()),
+            Val::Str(s) | Val::BareAxis(s) => Ok(s.as_str()),
             _ => Err(format!("{ctx}: expected string")),
+        }
+    }
+    fn as_pivot(&self, ctx: &str) -> Result<sculta_core::Pivot, String> {
+        if let Val::List(_) = self {
+            let p = self.as_vec3(ctx)?;
+            Ok(sculta_core::Pivot::Point([p.x, p.y, p.z]))
+        } else {
+            sculta_core::Pivot::parse(self.as_str(ctx)?).map_err(|e| format!("{ctx}: {e}"))
+        }
+    }
+    fn into_concat_text(self, ctx: &str) -> Result<String, String> {
+        match self {
+            Val::Str(s) => Ok(s),
+            Val::Num(n) if n.is_finite() => Ok(pipe_expr::no_negative_zero(n).to_string()),
+            _ => Err(format!("{ctx}: expected number")),
         }
     }
     fn as_vec3(&self, ctx: &str) -> Result<Vec3, String> {
@@ -294,7 +343,13 @@ impl Val {
     }
     fn as_vec3_list(&self, ctx: &str) -> Result<Vec<Vec3>, String> {
         match self {
-            Val::List(v) if v.len() == 3 && matches!(v[0], Val::Num(_)) => {
+            // Three elements with no tuple among them can only be one point, so a wrong
+            // element is reported as such, wherever it sits.
+            Val::List(v)
+                if v.len() == 3
+                    && (matches!(v[0], Val::Num(_))
+                        || !v.iter().any(|e| matches!(e, Val::List(_)))) =>
+            {
                 Ok(vec![self.as_vec3(ctx)?])
             }
             Val::List(items) => {
@@ -362,6 +417,8 @@ fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
         })
         .collect()
 }
+// Keep repeated string joins bounded across loops and macro calls in one evaluation.
+const MAX_JOIN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMP_ITERS: usize = 512;
 const MAX_TOTAL_COMP_STEPS: usize = 8192;
 const MAX_MACRO_DEPTH: usize = 16;
@@ -381,15 +438,21 @@ fn whole_count(v: f64, ctx: &str) -> Result<usize, String> {
     whole_count_named(v, "count arguments (segs, levels, n, degree)", ctx)
 }
 
-/// Whole signed integer helper for `range(start, stop, step)` bounds.
-fn whole_int(v: f64, ctx: &str) -> Result<i64, String> {
-    if v.is_finite() && v.fract() == 0.0 && v.abs() <= 1.0e9 {
-        Ok(v as i64)
-    } else {
-        Err(format!(
-            "{ctx}: range bounds/step must be finite whole integers (got {v})"
-        ))
+/// Both dialects validate the level before casting it to an integer.
+pub(crate) fn make_icosphere(r: f64, level: f64, op_id: u32, ctx: &str) -> Result<PolyMesh, String> {
+    use sculta_core::primitives::{icosphere_face_count, MAX_ICOSPHERE_SUBDIV as MAX};
+    if !r.is_finite() || r <= 1e-9 {
+        return Err(format!("{ctx}: icosphere requires positive radius (r={r})"));
     }
+    let subdiv = whole_count_named(level, "icosphere subdivision levels", ctx)?;
+    if subdiv > MAX {
+        return Err(format!(
+            "{ctx}: icosphere subdiv={subdiv} ({} faces) exceeds max subdiv {MAX} ({} faces)",
+            icosphere_face_count(subdiv),
+            icosphere_face_count(MAX),
+        ));
+    }
+    Ok(sculta_core::primitives::make_icosphere(r, subdiv, op_id))
 }
 
 /// Orients a z-axis primitive (cyl/cone/pipe) along `axis=` x, y or z in any case (default z).
@@ -397,7 +460,7 @@ fn whole_int(v: f64, ctx: &str) -> Result<i64, String> {
 fn orient_along_axis(m: &mut PolyMesh, axis: Option<&Val>, ctx: &str) -> Result<(), String> {
     match axis {
         None => {}
-        Some(Val::Str(s)) => match s.to_lowercase().as_str() {
+        Some(Val::Str(s) | Val::BareAxis(s)) => match s.to_lowercase().as_str() {
             "x" => m.rotate_deg(0.0, 90.0, 0.0),
             "y" => m.rotate_deg(90.0, 0.0, 0.0),
             "z" => {}
@@ -431,7 +494,7 @@ fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
 fn axis_letter(v: Option<&Val>, ctx: &str) -> Result<char, String> {
     let got = match v {
         None => return Ok('z'),
-        Some(Val::Str(s)) => {
+        Some(Val::Str(s) | Val::BareAxis(s)) => {
             return s
                 .chars()
                 .next()
@@ -446,32 +509,9 @@ fn axis_letter(v: Option<&Val>, ctx: &str) -> Result<char, String> {
     Err(format!("{ctx}: invalid axis: got {got}, not x, y or z (quote the axis if a variable or part has that name)"))
 }
 
-/// A result of `-0.0` becomes `0.0`, so it never prints or exports as `-0`.
-fn no_negative_zero(v: f64) -> f64 {
-    if v == 0.0 {
-        0.0
-    } else {
-        v
-    }
-}
-
 /// Result of a new maths function: an error if not finite (as `sqrt`), and `0.0` for `-0.0`.
 fn finite_result(v: f64, ctx: &str) -> Result<Val, String> {
-    Ok(Val::Num(no_negative_zero(check_finite(v, ctx)?)))
-}
-
-/// `a % b` as in Python: the remainder takes the sign of `b`, so `-1 % 3` is 2. `None` when `b` is 0.
-fn floored_rem(a: f64, b: f64) -> Option<f64> {
-    if b == 0.0 {
-        return None;
-    }
-    let r = a % b;
-    let r = if r != 0.0 && (r < 0.0) != (b < 0.0) {
-        r + b
-    } else {
-        r
-    };
-    Some(no_negative_zero(r))
+    Ok(Val::Num(pipe_expr::no_negative_zero(check_finite(v, ctx)?)))
 }
 
 /// SplitMix64 finaliser: every input bit affects every output bit.
@@ -498,7 +538,10 @@ fn rand_arg(v: f64, arg: &str, ctx: &str) -> Result<f64, String> {
 /// `rand(i, seed)`: a number in `[0, 1)` fixed by its two arguments. There is no generator state,
 /// so the same arguments give the same number on every run and platform, whatever the call order.
 fn seeded_rand(i: f64, seed: f64) -> f64 {
-    let h = mix64(no_negative_zero(i).to_bits() ^ mix64(no_negative_zero(seed).to_bits()));
+    let h = mix64(
+        pipe_expr::no_negative_zero(i).to_bits()
+            ^ mix64(pipe_expr::no_negative_zero(seed).to_bits()),
+    );
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
@@ -579,6 +622,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "floor" | "ceil" | "round" => 1,
         "pow" | "rand" => 2,
         "clamp" => 3,
+        "len" | "sum" => 1,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
@@ -589,6 +633,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "cyl" | "cylinder" | "prism" => 4,
         "cone" | "frustum" => 4,
         "sphere" => 2,
+        "icosphere" => 2,
         "torus" => 3,
         "revolve" => 2,
         "arc_tube" => 7,
@@ -603,7 +648,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "gear" => 5,
         "load_scene" | "load_solid" => 2,
         "load" | "import" => 2,
-        "pivot" => 2,
+        "pivot" | "group" => 2,
         "smooth" => 3,
         "flat" => 1,
         "between" => 2,
@@ -692,6 +737,7 @@ const CALL_NAMES: &[&str] = &[
     "cone",
     "frustum",
     "sphere",
+    "icosphere",
     "torus",
     "revolve",
     "arc_tube",
@@ -751,6 +797,8 @@ const CALL_NAMES: &[&str] = &[
     "clamp",
     "pow",
     "rand",
+    "len",
+    "sum",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -802,13 +850,24 @@ const PIPE_OP_NAMES: &[&str] = &[
     "group",
 ];
 
+/// Render commands can look like typos for unrelated functions such as `sin`.
+const RENDER_SCENE_NAMES: &[&str] = &[
+    "camera", "light", "lamp", "sun", "spot", "point_light", "spot_light", "sun_light", "area_light", "env", "sky", "world",
+];
+const RENDER_SCENE_HINT: &str = " (frame a preview with the native CLI `sculta render --camera frame.json --out preview.png scene.sculta`. \
+     Add lights in a renderer such as Jolteon)";
+
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
 fn unknown_name_hint(name: &str, known: &[&str]) -> String {
     let lower = name.to_lowercase();
-    let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
-    let suggestion = match best {
-        Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
-        _ => String::new(),
+    let suggestion = if RENDER_SCENE_NAMES.contains(&lower.as_str()) {
+        RENDER_SCENE_HINT.to_string()
+    } else {
+        let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
+        match best {
+            Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
+            _ => String::new(),
+        }
     };
     format!("{suggestion}; accepted: {}", known.join(", "))
 }
@@ -875,6 +934,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "clamp" => &["x", "lo", "hi"],
         "pow" => &["base", "exp"],
         "rand" => &["i", "seed"],
+        "len" | "sum" => &["xs", "list"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &[
             "points", "pts", "degree", "deg", "segs", "segments", "weights",
@@ -883,7 +943,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "section" => &["part", "p", "z"],
         "features" | "facts" => &["part", "p"],
         "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
-        "group" => &["path", "name", "parts", "children"],
+        "group" => &["path", "name", "parts", "children", "pivot"],
         "inst" | "instance" => &[
             "part", "mesh", "proto", "at", "pos", "rot", "rotate", "scale", "group", "parent",
             "name",
@@ -894,6 +954,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
         "cone" | "frustum" => &["r0", "r_bot", "r_bottom", "r1", "r_top", "h", "height", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "sphere" => &["r", "radius", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
+        "icosphere" => &["r", "radius", "subdiv", "subdivisions", "level", "levels", "rot", "rotate", "at", "center", "z0"],
         "torus" => &["R", "major", "r", "minor", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
@@ -906,7 +967,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
-        "load_scene" | "load_solid" => &["path", "yup"],
+        "load_scene" => &["path", "yup", "frames"],
+        "load_solid" => &["path", "yup"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
         "pivot" => &["mode", "at"],
         "smooth" => &["angle", "weighted"],
@@ -969,7 +1031,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         ],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
-        "group" => &["path", "name"],
+        "group" => &["path", "name", "pivot"],
         _ => return None,
     })
 }
@@ -1000,6 +1062,7 @@ struct Parser<'a> {
     depth: usize,
     stmts: usize,
     comp_steps: usize,
+    join_bytes_left: usize,
     macro_depth: usize,
     macro_calls: usize,
     scene: &'a mut Scene,
@@ -1007,7 +1070,7 @@ struct Parser<'a> {
     macros: HashMap<String, MacroDef>,
     last_stmt_bare_selector: Option<(usize, String, String)>,
     current_target: Option<String>,
-    pending_group: Option<String>,
+    pending_group: Option<(String, Option<sculta_core::Pivot>)>,
     bool_read_depth: usize,
     consumed_reads: Vec<String>,
     refined_reads: Vec<String>,
@@ -1051,9 +1114,13 @@ impl<'a> Parser<'a> {
     fn enter(&mut self) -> Result<(), String> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
+            // A bracket or call enters two parser levels (pipe, then unary), and the
+            // statement itself takes the first two.
             return Err(format!(
-                "line {}: expression nesting exceeds limit ({MAX_PARSE_DEPTH})",
-                self.line()
+                "line {}: expression nesting exceeds limit ({MAX_PARSE_DEPTH} parser levels). \
+                 Brackets and calls use two levels each, so they can nest about {} deep",
+                self.line(),
+                MAX_PARSE_DEPTH / 2 - 1
             ));
         }
         Ok(())
@@ -1208,6 +1275,13 @@ impl<'a> Parser<'a> {
         {
             return self.parse_def_stmt();
         }
+        if matches!(
+            self.toks.get(self.pos..self.pos + 3),
+            Some([(Tok::Ident(f), _), (Tok::Ident(_), _), (Tok::Ident(inkw), _)])
+                if f == "for" && inkw == "in"
+        ) {
+            return Err(pipe_expr::statement_for_error(stmt_line));
+        }
         // Check `ID = expr`
         if let Tok::Ident(name) = self.peek().clone() {
             if self.pos + 1 < self.toks.len() && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
@@ -1224,7 +1298,7 @@ impl<'a> Parser<'a> {
                 let rhs_end = self.pos;
                 if rhs_end == rhs_start + 1 {
                     if let Tok::Ident(ref rhs_id) = self.toks[rhs_start].0 {
-                        if is_bare_selector_kw(rhs_id) && matches!(&val, Val::Str(s) if s == rhs_id)
+                        if is_bare_selector_kw(rhs_id) && matches!(&val, Val::Str(s) | Val::BareAxis(s) if s == rhs_id)
                         {
                             self.last_stmt_bare_selector =
                                 Some((stmt_line, name.clone(), rhs_id.clone()));
@@ -1238,10 +1312,15 @@ impl<'a> Parser<'a> {
                             self.scene
                                 .set_part_certified(name.clone(), Arc::unwrap_or_clone(m), val_certs)
                                 .map_err(|e| self.map_scene_err(&ctx, e))?;
-                            if let Some(grp) = self.pending_group.take() {
+                            if let Some((grp, pivot)) = self.pending_group.take() {
                                 self.scene
-                                    .set_part_group(&name, grp)
+                                    .set_part_group(&name, &grp)
                                     .map_err(|e| self.map_scene_err(&ctx, e))?;
+                                if let Some(pivot) = pivot {
+                                    self.scene
+                                        .set_group_pivot(&grp, pivot)
+                                        .map_err(|e| self.map_scene_err(&ctx, e))?;
+                                }
                             }
                             crate::bare_expr::mark_provenance(
                                 self.scene,
@@ -1505,7 +1584,18 @@ impl<'a> Parser<'a> {
                     used_bool_op = true;
                 }
                 let (pos_args, kw_args) = args_res?;
+                let was_list = matches!(cur, Val::List(_));
                 let base = self.mesh_or_union(cur, &format!("line {line}: pipe into '{op_name}'"))?;
+                if was_list
+                    && pos_args.is_empty()
+                    && kw_args.is_empty()
+                    && matches!(op_name.as_str(), "add" | "union")
+                {
+                    first_pipe = false;
+                    pipe_certs = None;
+                    cur = Val::Mesh(base);
+                    continue;
+                }
                 let in_certs = if first_pipe {
                     head_ident
                         .as_deref()
@@ -1541,17 +1631,42 @@ impl<'a> Parser<'a> {
             let op = self.bump();
             let rhs = self.parse_mul()?;
             let ctx = format!("line {line}: arithmetic");
-            let a = lhs.as_num(&ctx)?;
-            let b = rhs.as_num(&ctx)?;
-            let r = if op == Tok::Plus { a + b } else { a - b };
-            lhs = Val::Num(check_finite(r, &ctx)?);
+            // `"book_" + n` joins strings (and numbers) so a palette macro can
+            // mint a distinct material name per colour (#445). `-` never joins.
+            if op == Tok::Plus && (matches!(lhs, Val::Str(_)) || matches!(rhs, Val::Str(_))) {
+                let mut text = lhs.into_concat_text(&ctx)?;
+                let suffix = rhs.into_concat_text(&ctx)?;
+                self.join_bytes_left = self.join_bytes_left
+                    .checked_sub(text.len().saturating_add(suffix.len()))
+                    .ok_or_else(|| format!("{ctx}: string joins exceed {MAX_JOIN_BYTES} bytes per evaluation"))?;
+                text.push_str(&suffix);
+                lhs = Val::Str(text);
+                continue;
+            }
+            lhs = match (op, lhs, rhs) {
+                (Tok::Plus, Val::List(xs), Val::List(ys)) => {
+                    Val::List(pipe_expr::concat_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?)
+                }
+                (Tok::Plus, Val::List(_), _) | (Tok::Plus, _, Val::List(_)) => {
+                    return Err(format!("{ctx}: '+' requires two numbers or two lists"));
+                }
+                (op, l, r) => {
+                    let a = l.as_num(&ctx)?;
+                    let b = r.as_num(&ctx)?;
+                    let v = if op == Tok::Plus { a + b } else { a - b };
+                    Val::Num(check_finite(v, &ctx)?)
+                }
+            };
         }
         Ok(lhs)
     }
 
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
-        while matches!(self.peek(), Tok::Star | Tok::Slash | Tok::Percent) {
+        while matches!(
+            self.peek(),
+            Tok::Star | Tok::Slash | Tok::SlashSlash | Tok::Percent
+        ) {
             let line = self.line();
             let op = self.bump();
             let rhs = self.parse_unary()?;
@@ -1561,7 +1676,10 @@ impl<'a> Parser<'a> {
             let r = match op {
                 Tok::Star => a * b,
                 Tok::Slash => a / b,
-                _ => floored_rem(a, b).ok_or_else(|| format!("{ctx}: '%' by zero"))?,
+                Tok::SlashSlash => {
+                    pipe_expr::floored_div(a, b).ok_or_else(|| format!("{ctx}: '//' by zero"))?
+                }
+                _ => pipe_expr::floored_rem(a, b).ok_or_else(|| format!("{ctx}: '%' by zero"))?,
             };
             lhs = Val::Num(check_finite(r, &ctx)?);
         }
@@ -1575,7 +1693,7 @@ impl<'a> Parser<'a> {
             self.bump();
             let v = self.parse_unary()?;
             match v {
-                Val::Str(ref s) if matches!(s.as_str(), "x" | "y" | "z") => {
+                Val::Str(ref s) | Val::BareAxis(ref s) if matches!(s.as_str(), "x" | "y" | "z") => {
                     Ok(Val::Str(format!("-{s}")))
                 }
                 other => Ok(Val::Num(-other.as_num(&format!("line {line}: unary '-'"))?)),
@@ -1668,6 +1786,8 @@ impl<'a> Parser<'a> {
                                 self.consumed_reads.push(id.clone());
                             }
                             Ok(Val::Mesh(Arc::clone(m)))
+                        } else if matches!(id.as_str(), "x" | "y" | "z") {
+                            Ok(Val::BareAxis(id))
                         } else if is_bare_selector_kw(id.as_str()) {
                             Ok(Val::Str(id))
                         } else {
@@ -1736,89 +1856,55 @@ impl<'a> Parser<'a> {
             return Err(format!("{ctx}: missing expression before 'for'"));
         }
         self.pos = for_pos + 1; // past 'for'
-        let var_name = match self.bump() {
-            Tok::Ident(s) if !matches!(s.as_str(), "for" | "in" | "def") => s,
-            other => {
-                return Err(format!(
-                    "{ctx}: expected loop variable name after 'for', got {}",
-                    other.describe()
-                ))
-            }
-        };
+        let (var_names, unpack) = self.parse_comp_targets(&ctx)?;
         match self.bump() {
             Tok::Ident(ref s) if s == "in" => {}
             other => {
                 return Err(format!(
-                    "{ctx}: expected 'in' after '{var_name}', got {}",
+                    "{ctx}: expected 'in' after '{}', got {}",
+                    var_names.join(", "),
                     other.describe()
                 ))
             }
         }
-        match self.bump() {
-            Tok::Ident(ref s) if s == "range" => {}
-            other => {
-                return Err(format!(
-                    "{ctx}: expected 'range(...)' after 'in', got {}",
-                    other.describe()
-                ))
-            }
-        }
-        let (r_pos, r_kw) = self.parse_call_args()?;
-        if !r_kw.is_empty() {
-            return Err(format!("{ctx}: range() accepts positional arguments only"));
-        }
-        let (start, stop, step) = match r_pos.len() {
-            1 => (0i64, whole_int(r_pos[0].as_num(&ctx)?, &ctx)?, 1i64),
-            2 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                1i64,
-            ),
-            3 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[2].as_num(&ctx)?, &ctx)?,
-            ),
-            n => return Err(format!("{ctx}: range() takes 1 to 3 arguments, got {n}")),
+        let items = if matches!(self.peek(), Tok::Ident(s) if s == "range")
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::LParen))
+        {
+            self.bump(); // "range"
+            let (r_pos, r_kw) = self.parse_call_args()?;
+            self.expect(&Tok::RBracket)?;
+            pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, &ctx)?
+        } else {
+            let iter_val = self.parse_pipe()?;
+            self.expect(&Tok::RBracket)?;
+            pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, &ctx)?
         };
-        if step == 0 {
-            return Err(format!("{ctx}: range() step must not be 0"));
-        }
-        self.expect(&Tok::RBracket)?;
         let after_bracket = self.pos;
 
-        let count_i64: i64 = if step > 0 {
-            if stop <= start {
-                0
-            } else {
-                (stop - start + step - 1) / step
-            }
-        } else if stop >= start {
-            0
-        } else {
-            (start - stop + (-step) - 1) / (-step)
-        };
-        if count_i64 as usize > MAX_COMP_ITERS {
-            return Err(format!(
-                "{ctx}: range count ({count_i64}) exceeds limit ({MAX_COMP_ITERS})"
-            ));
-        }
-        let count = count_i64 as usize;
-
-        let prev_var = self.vars.get(&var_name).cloned();
+        let prev_vars: Vec<(String, Option<Val>)> = var_names
+            .iter()
+            .map(|n| (n.clone(), self.vars.get(n).cloned()))
+            .collect();
+        let item_count = items.len();
         let eval_res: Result<Vec<Val>, String> = (|| {
-            let mut out = Vec::with_capacity(count);
-            for idx in 0..count {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.into_iter().enumerate() {
                 self.comp_steps += 1;
                 if self.comp_steps > MAX_TOTAL_COMP_STEPS {
                     return Err(format!(
                         "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
                     ));
                 }
-                let cur_val = start + (idx as i64) * step;
-                self.vars.insert(var_name.clone(), Val::Num(cur_val as f64));
+                if !unpack {
+                    self.vars.insert(var_names[0].clone(), item);
+                } else {
+                    let values = pipe_expr::unpack_comp_item(item, var_names.len(), idx, item_count, &ctx)?;
+                    for (name, v) in var_names.iter().zip(values) {
+                        self.vars.insert(name.clone(), v);
+                    }
+                }
                 self.pos = body_start;
-                let item = self.parse_pipe()?;
+                let item_val = self.parse_pipe()?;
                 if self.pos != for_pos {
                     return Err(format!(
                         "line {}: unexpected {} before 'for' in list comprehension",
@@ -1826,21 +1912,68 @@ impl<'a> Parser<'a> {
                         self.peek().describe()
                     ));
                 }
-                out.push(item);
+                out.push(item_val);
             }
             Ok(out)
         })();
 
-        match prev_var {
-            Some(v) => {
-                self.vars.insert(var_name, v);
-            }
-            None => {
-                self.vars.remove(&var_name);
+        for (name, prev) in prev_vars {
+            match prev {
+                Some(v) => {
+                    self.vars.insert(name, v);
+                }
+                None => {
+                    self.vars.remove(&name);
+                }
             }
         }
         self.pos = after_bracket;
         Ok(Val::List(eval_res?))
+    }
+
+    /// Loop targets after `for`: `x`, `x, z`, `(x, z)`, `(x, z,)` or `(x,)`.
+    /// Returns the target names and whether elements must be unpacked (true when
+    /// a comma was present, so `(x)` binds whole elements while `(x,)` unpacks 1-tuples).
+    fn parse_comp_targets(&mut self, ctx: &str) -> Result<(Vec<String>, bool), String> {
+        let parenthesized = matches!(self.peek(), Tok::LParen);
+        if parenthesized {
+            self.bump();
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut saw_comma = false;
+        loop {
+            let after = match (names.is_empty(), parenthesized) {
+                (true, false) => "'for'",
+                (true, true) => "'('",
+                (false, _) => "','",
+            };
+            let name = match self.bump() {
+                Tok::Ident(s) if !matches!(s.as_str(), "for" | "in" | "def") => s,
+                other => {
+                    return Err(format!(
+                        "{ctx}: expected loop variable name after {after}, got {}",
+                        other.describe()
+                    ))
+                }
+            };
+            if names.contains(&name) {
+                return Err(format!("{ctx}: loop variable '{name}' is named twice"));
+            }
+            names.push(name);
+            if matches!(self.peek(), Tok::Comma) {
+                self.bump();
+                saw_comma = true;
+                if parenthesized && matches!(self.peek(), Tok::RParen) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if parenthesized {
+            self.expect(&Tok::RParen)?;
+        }
+        Ok((names, saw_comma))
     }
 
     fn eval_macro_call(
@@ -2151,6 +2284,30 @@ impl<'a> Parser<'a> {
                 let seed = rand_arg(get_num(1, "seed", Some(0.0))?, "seed", &ctx)?;
                 return Ok(Val::Num(seeded_rand(i, seed)));
             }
+            "len" | "sum" => {
+                // Both keyword aliases name the same input as position zero.
+                if pos.len() + kw.len() > 1 {
+                    return Err(format!("{ctx}: multiple values for argument 'xs'"));
+                }
+                let v = pos
+                    .first()
+                    .or_else(|| kw.values().next())
+                    .ok_or_else(|| format!("{ctx}: missing argument 'xs' (pos 0)"))?;
+                let items = match v {
+                    Val::List(items) if name == "len" => return Ok(Val::Num(items.len() as f64)),
+                    Val::List(items) => items,
+                    Val::Str(s) | Val::BareAxis(s) if name == "len" => {
+                        return Ok(Val::Num(s.chars().count() as f64));
+                    }
+                    _ if name == "len" => return Err(format!("{ctx}: expected list or string")),
+                    _ => return Err(format!("{ctx}: expected list of numbers")),
+                };
+                let mut total = 0.0;
+                for item in items {
+                    total += item.as_num(&ctx)?;
+                }
+                return finite_result(total, &ctx);
+            }
             "bezier" => {
                 let ctrl = kw
                     .get("points")
@@ -2331,7 +2488,13 @@ impl<'a> Parser<'a> {
                 return Ok(Val::Bool(true));
             }
             "undo" => {
-                self.scene.undo().map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene.undo().map_err(|e| match e {
+                    sculta_core::SceneError::NothingToUndo => format!(
+                        "{ctx}: {e}. Undo reverts a whole earlier eval. \
+                         Within this script, use checkpoint(\"x\") before editing and rollback(\"x\") to restore it."
+                    ),
+                    e => format!("{ctx}: {e}"),
+                })?;
                 self.vars.clear();
                 for (k, &v) in self.scene.scalars() {
                     self.vars.insert(k.clone(), Val::Num(v));
@@ -2399,7 +2562,7 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: missing parts list (e.g. [\"a\", \"b\"])"))?;
                 let mut count = 0usize;
                 match parts_val {
-                    Val::Str(s) => {
+                    Val::Str(s) | Val::BareAxis(s) => {
                         self.scene
                             .set_part_group(s, &path)
                             .map_err(|e| format!("{ctx}: {e}"))?;
@@ -2419,6 +2582,11 @@ impl<'a> Parser<'a> {
                             "{ctx}: parts must be a part name string or list of part name strings"
                         ))
                     }
+                }
+                if let Some(v) = kw.get("pivot") {
+                    self.scene
+                        .set_group_pivot(&path, v.as_pivot(&ctx)?)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
                 }
                 return Ok(Val::Num(count as f64));
             }
@@ -2625,7 +2793,7 @@ impl<'a> Parser<'a> {
                     || sz <= 1e-9
                 {
                     return Err(format!(
-                        "{ctx}: box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"
+                        "{ctx}: box requires finite dimensions > 1e-9 (sx={sx}, sy={sy}, sz={sz})"
                     ));
                 }
                 sculta_core::primitives::make_box(sx, sy, sz, op_id)
@@ -2686,6 +2854,11 @@ impl<'a> Parser<'a> {
                 };
                 sculta_core::primitives::make_sphere(r, segs, rings, op_id)
             }
+            "icosphere" => {
+                let r = get_num_any(0, &["r", "radius"], None)?;
+                let level = get_num_any(1, &["subdiv", "subdivisions", "level", "levels"], Some(1.0))?;
+                make_icosphere(r, level, op_id, &ctx)?
+            }
             "torus" => {
                 let maj = get_num_any(0, &["R", "major"], None)?;
                 let min = get_num_any(1, &["r", "minor"], None)?;
@@ -2714,7 +2887,12 @@ impl<'a> Parser<'a> {
                 let prof = prof_val.as_vec2_list(&ctx)?;
                 let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "revolve", "segs", segs, 3, 128);
-                sculta_core::primitives::make_revolve(&prof, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
+                let (mesh, warning) = sculta_core::primitives::make_revolve_with_warning(&prof, segs, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                if let Some(msg) = warning {
+                    self.scene.push_warning(format!("line {line}: {msg}"));
+                }
+                mesh
             }
             "arc_tube" => {
                 let center = if let Some(v) = kw
@@ -2833,7 +3011,8 @@ impl<'a> Parser<'a> {
                     if !all_same_k {
                         warn_if_clamped(self.scene, "loft", "segs", s, 8, 128);
                     }
-                    s
+                    // Zero is reserved for explicit exact mode in the kernel.
+                    s.clamp(8, 128)
                 };
                 let thickness = get_num_any(2, &["thickness", "t", "wall"], Some(0.0))?;
                 let align = kw
@@ -2962,28 +3141,16 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .map(|value| value.as_bool(&ctx))
                     .transpose()?;
-                let parts = self
-                    .scene
-                    .load_glb_parts_with_groups(path, yup)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
                 if name == "load_solid" {
-                    let parts = parts.into_iter().map(|(part, _, mesh)| (part, mesh)).collect();
+                    let parts = self.scene.load_glb_parts(path, yup)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
                     sculta_core::import::union_glb_parts(parts)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 } else {
-                    let tx = self.scene.begin_transaction();
-                    for (part, group, mesh) in parts {
-                        // Keep the file's parent nodes as the part's group path, so export rebuilds them.
-                        let placed = self.scene.set_part(part.clone(), mesh).and_then(|_| {
-                            if !group.is_empty() || self.scene.part_group(&part).is_some() {
-                                self.scene.set_part_group(&part, &group)?;
-                            }
-                            Ok(())
-                        });
-                        if let Err(err) = placed {
-                            self.scene.abort_transaction(tx);
-                            return Err(self.map_scene_err(&ctx, err));
-                        }
+                    let frames = kw.get("frames").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                    let names = self.scene.import_glb_scene(path, yup, frames)
+                        .map_err(|err| self.map_scene_err(&ctx, err))?;
+                    for part in names {
                         self.vars.remove(&part);
                     }
                     return Ok(Val::Bool(true));
@@ -3006,8 +3173,9 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             _ => {
+                // Some names are both a call and a pipe op (group, anchor): list each once.
                 let mut known: Vec<&str> = CALL_NAMES.to_vec();
-                known.extend_from_slice(PIPE_OP_NAMES);
+                known.extend(PIPE_OP_NAMES.iter().filter(|op| !CALL_NAMES.contains(op)));
                 return Err(format!(
                     "{ctx}: unknown function '{name}'{}",
                     unknown_name_hint(name, &known)
@@ -3024,8 +3192,10 @@ impl<'a> Parser<'a> {
             if let Some(at) = kw.get("at").or_else(|| kw.get("center")) {
                 let pts = at.as_vec3_list(&ctx)?;
                 if pts.len() > MAX_BATCH_POINTS {
+                    let key = if kw.contains_key("at") { "at" } else { "center" };
                     return Err(format!(
-                        "{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})",
+                        "{ctx}: {key}=[...] count {} exceeds limit ({MAX_BATCH_POINTS}). \
+                         For separate copies of one shape, use inst(shape, at=[...])",
                         pts.len()
                     ));
                 }
@@ -3072,6 +3242,7 @@ impl<'a> Parser<'a> {
                         }
                         inst_bbs.push(ibb);
                     }
+                    combined.placement_count = inst_bbs.len();
                     mesh = combined;
                 }
             }
@@ -3846,14 +4017,7 @@ impl<'a> Parser<'a> {
                     .ok_or(format!(
                         "{ctx}: missing pivot (\"origin\", \"center\", \"base\" or (x, y, z))"
                     ))?;
-                mesh.pivot = Some(match v {
-                    Val::List(_) => {
-                        let p = v.as_vec3(&ctx)?;
-                        sculta_core::Pivot::Point([p.x, p.y, p.z])
-                    }
-                    _ => sculta_core::Pivot::parse(v.as_str(&ctx)?)
-                        .map_err(|e| format!("{ctx}: {e}"))?,
-                });
+                mesh.pivot = Some(v.as_pivot(&ctx)?);
                 Ok(mesh)
             }
             "solidify" => {
@@ -4124,7 +4288,8 @@ impl<'a> Parser<'a> {
                         "{ctx}: missing group path (e.g. | group(\"pavilion/drum\"))"
                     ))?
                     .as_str(&ctx)?;
-                self.pending_group = Some(path.to_string());
+                let pivot = kw.get("pivot").map(|v| v.as_pivot(&ctx)).transpose()?;
+                self.pending_group = Some((path.to_string(), pivot));
                 Ok(mesh)
             }
             _ => Err(format!(
@@ -4240,6 +4405,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         depth: 0,
         stmts: 0,
         comp_steps: 0,
+        join_bytes_left: MAX_JOIN_BYTES,
         macro_depth: 0,
         macro_calls: 0,
         scene,

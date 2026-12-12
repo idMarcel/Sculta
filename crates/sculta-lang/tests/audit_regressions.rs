@@ -124,8 +124,10 @@ fn glb_import_ignores_base_color_alpha_for_opaque_materials() {
 #[test]
 fn remesh_voxel_handles_huge_and_infinite_voxel_size() {
     let b = make_box(1.0, 1.0, 1.0, 1);
-    let r_inf = remesh_voxel(&b, f64::INFINITY, 1).expect("inf voxel size must not panic");
-    assert!(!r_inf.faces.is_empty());
+    // Reject non-finite sizes and clamp huge finite sizes.
+    for vs in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(remesh_voxel(&b, vs, 1).is_err(), "{vs} must be rejected");
+    }
 
     let mut s = Scene::new();
     let obs = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1) | remesh(1e308)")
@@ -1027,4 +1029,74 @@ fn load_scene_keeps_the_group_parents_of_each_part() {
     assert_eq!(other.part_group("free"), None);
     assert_eq!(other.get_part("hand").unwrap().aabb().min.x, 5.0);
     assert_eq!(glb_mesh_node_paths(&other.export_scene_glb_bytes(true).unwrap()).unwrap(), ["Scene/arm/hand", "free"]);
+}
+
+fn arm_fixture() -> (&'static str, Vec<u8>) {
+    let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    let json = r#"{
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"body","children":[1],"translation":[3,0,0]},
+                 {"name":"arm","children":[2],"matrix":[0,1,0,0,-1,0,0,0,0,0,1,0,0,2,0,1]},
+                 {"name":"hand","mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]
+    }"#;
+    (json, positions)
+}
+
+#[test]
+fn load_scene_frames_preserves_local_axes_after_world_edit() {
+    let (json, positions) = arm_fixture();
+    let mut scene = Scene::new();
+    scene.strict_manifold = false; // open triangle
+    scene.insert_asset("arm.glb", make_glb(json, &positions));
+    eval_script(&mut scene, Dialect::Pipe, r#"load_scene("arm.glb", frames=true)
+hand = hand | move(1,0,0)"#).unwrap();
+    let bytes = scene.export_scene_glb_bytes(true).unwrap();
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+    let arm = doc["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "arm").unwrap();
+    assert_eq!(arm["translation"], serde_json::json!([0.0, 2.0, 0.0]));
+    assert!((arm["rotation"][2].as_f64().unwrap().abs() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    assert!((read_glb_bytes(&bytes).unwrap().aabb().min.x - 3.0).abs() < 1e-6);
+    for invalid in [r#""scale":[1,2,1]"#, r#""scale":[-1,1,1]"#, r#""scale":[1,1,0]"#,
+                    r#""matrix":[1,0,0,0,0.2,1,0,0,0,0,1,0,0,0,0,1]"#] {
+        let bad = json.replace(r#""translation":[3,0,0]"#, invalid).replace("body", "new");
+        scene.insert_asset("bad.glb", make_glb(&bad, &positions));
+        let err = eval_script(&mut scene, Dialect::Pipe, r#"load_scene("bad.glb", frames=true)"#).unwrap_err();
+        assert!(err.contains("rigid"), "{err}");
+        assert_eq!(bytes, scene.export_scene_glb_bytes(true).unwrap());
+    }
+}
+
+#[test]
+fn load_scene_frames_combine_a_world_pivot_with_imported_axes() {
+    let (json, positions) = arm_fixture();
+    let mut s = Scene::new();
+    s.strict_manifold = false;
+    s.insert_asset("arm.glb", make_glb(json, &positions));
+    eval_script(&mut s, Dialect::Pipe, r#"load_scene("arm.glb", frames=true)"#).unwrap();
+    let original = s.export_scene_glb_bytes(true).unwrap();
+    eval_script(&mut s, Dialect::Pipe, r#"group("body/arm", "hand", pivot=(4,0,3))"#).unwrap();
+    let bytes = s.export_scene_glb_bytes(true).unwrap();
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+    let arm = doc["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "arm").unwrap();
+    // New world point (4,3,0) in glTF, relative to body at (3,0,0).
+    assert_eq!(arm["translation"], serde_json::json!([1.0, 3.0, 0.0]));
+    assert!((arm["rotation"][2].as_f64().unwrap().abs() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    let bb = read_glb_bytes(&bytes).unwrap().aabb();
+    assert!((bb.min - Vec3::new(2., 0., 2.)).len() < 1e-6);
+    assert!((bb.max - Vec3::new(3., 0., 3.)).len() < 1e-6);
+    eval_script(&mut s, Dialect::Pipe, r#"group("body/arm", "hand", pivot="origin")"#).unwrap();
+    assert_eq!(original, s.export_scene_glb_bytes(true).unwrap());
+    eval_script(&mut s, Dialect::Pipe, r#"group("body/arm", "hand", pivot=(4,0,3))
+load_scene("arm.glb")"#).unwrap();
+    let mut baked = Scene::new();
+    baked.strict_manifold = false;
+    baked.insert_asset("arm.glb", make_glb(json, &positions));
+    eval_script(&mut baked, Dialect::Pipe, r#"load_scene("arm.glb")"#).unwrap();
+    assert_eq!(s.export_scene_glb_bytes(true).unwrap(), baked.export_scene_glb_bytes(true).unwrap());
 }

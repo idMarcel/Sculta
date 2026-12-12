@@ -1161,6 +1161,15 @@ pub fn write_scene_glb_bytes_with_options(
     unit: Unit,
     opts: crate::instancing::GlbSceneOptions,
 ) -> Result<Vec<u8>, String> {
+    write_grouped_scene_glb(nodes, unit, opts, &Default::default())
+}
+
+pub(crate) fn write_grouped_scene_glb(
+    nodes: &[crate::instancing::SceneExportNode<'_>],
+    unit: Unit,
+    opts: crate::instancing::GlbSceneOptions,
+    frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
+) -> Result<Vec<u8>, String> {
     use crate::instancing::{
         choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
         ClusterPackFeatures, DedupInstance, ScenePackStrategy,
@@ -1358,6 +1367,14 @@ pub fn write_scene_glb_bytes_with_options(
     let mut group_node_map: HashMap<String, usize> = HashMap::new();
     let mut group_children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
 
+    // Keep deduplication and spatial batching in world space. Only emitted TRS is local.
+    let local = |world: crate::instancing::Trs, parent: Option<&str>| {
+        parent.and_then(|path| frames.get(path))
+            .map_or(world, |frame| world.relative_to_rigid(frame))
+            .to_gltf_space(opts.yup, k)
+    };
+    let local_trs = |inst: &DedupInstance<'_>| local(inst.trs, inst.group);
+
     let ensure_group = |group_path: &str,
                         gltf_nodes: &mut Vec<serde_json::Value>,
                         root_nodes: &mut Vec<usize>,
@@ -1379,7 +1396,19 @@ pub fn write_scene_glb_bytes_with_options(
                 existing
             } else {
                 let id = gltf_nodes.len();
-                gltf_nodes.push(serde_json::json!({"name": seg}));
+                let mut node = serde_json::json!({"name": seg});
+                if !frames.is_empty() {
+                    let parent = cur_path.rsplit_once('/').map(|(path, _)| path);
+                    let world = frames.get(cur_path.as_str()).copied().unwrap_or(crate::instancing::Trs::IDENTITY);
+                    let trs = local(world, parent);
+                    if trs.translation != [0.; 3] {
+                        node["translation"] = serde_json::json!(trs.translation.map(|v| v as f32));
+                    }
+                    if trs.has_rotation() {
+                        node["rotation"] = serde_json::json!(trs.rotation.map(|v| v as f32));
+                    }
+                }
+                gltf_nodes.push(node);
                 group_map.insert(cur_path.clone(), id);
                 if let Some(pidx) = parent_idx {
                     children_map.entry(pidx).or_default().push(id);
@@ -1503,7 +1532,7 @@ pub fn write_scene_glb_bytes_with_options(
         let strat = proto_strategies[inst.proto_idx];
         match strat {
             ScenePackStrategy::Standalone | ScenePackStrategy::DataInstance => {
-                let gtrs = inst.trs.to_gltf_space(opts.yup, k);
+                let gtrs = local_trs(inst);
                 push_child_node(
                     emit_trs_node(inst.name, mesh_idx, gtrs),
                     inst.group,
@@ -1547,7 +1576,7 @@ pub fn write_scene_glb_bytes_with_options(
                     for (cell_i, batch) in batches.into_iter().enumerate() {
                         if batch.len() == 1 {
                             let one = &instances[batch[0]];
-                            let gtrs = one.trs.to_gltf_space(opts.yup, k);
+                            let gtrs = local_trs(one);
                             push_child_node(
                                 emit_trs_node(one.name, mesh_idx, gtrs),
                                 grp_opt,
@@ -1560,7 +1589,7 @@ pub fn write_scene_glb_bytes_with_options(
                         }
                         let gtrs_list: Vec<crate::instancing::Trs> = batch
                             .iter()
-                            .map(|&ii| instances[ii].trs.to_gltf_space(opts.yup, k))
+                            .map(|&ii| local_trs(&instances[ii]))
                             .collect();
                         let any_rot = gtrs_list.iter().any(|t| t.has_rotation());
                         let any_scale = gtrs_list.iter().any(|t| t.has_scale());
@@ -2748,6 +2777,16 @@ pub fn write_step_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<
     w.flush().map_err(|e| e.to_string())
 }
 
+/// What to add after the supported list when an export extension has a known route through `.glb`
+/// (see the FBX row of the format table in `docs/reference/language-and-formats.md`).
+pub(crate) fn export_route_hint(ext: &str) -> &'static str {
+    if ext.eq_ignore_ascii_case("fbx") {
+        ". For FBX, export .glb and convert it in Blender or another DCC tool."
+    } else {
+        ""
+    }
+}
+
 /// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes,
 /// treating model coordinates as metres.
 pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
@@ -2771,7 +2810,8 @@ pub fn export_mesh_bytes_with_unit(
         "3mf" => write_3mf_bytes_with_unit(mesh, unit),
         "step" | "stp" => write_step_bytes_with_unit(mesh, unit),
         other => Err(format!(
-            "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step)"
+            "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step){}",
+            export_route_hint(other)
         )),
     }
 }
@@ -2982,7 +3022,8 @@ pub(crate) fn export_mesh_with_name(
             #[cfg(target_arch = "wasm32")]
             let supported = ".glb, .obj, .stl, .3mf, .step";
             Err(format!(
-                "unsupported export extension '.{ext}' (supported: {supported})"
+                "unsupported export extension '.{ext}' (supported: {supported}){}",
+                export_route_hint(&ext)
             ))
         }
     }

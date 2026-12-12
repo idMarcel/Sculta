@@ -339,6 +339,7 @@ pub fn solidify_mesh(
     let mut dir_count: std::collections::BTreeMap<(usize, usize), usize> =
         std::collections::BTreeMap::new();
     let mut has_pinched_face = false;
+    let mut turned_inside_out = false;
     for &fi in &keep_faces {
         let f = &mesh.faces[fi];
         let k = f.verts.len();
@@ -420,6 +421,18 @@ pub fn solidify_mesh(
             let a = f.verts[ci];
             let b = f.verts[(ci + 1) % k];
             *dir_count.entry((a, b)).or_insert(0) += 1;
+
+            // A rim can fold past the axis without flipping a face normal or
+            // producing a detectable intersection. Check before welding changes
+            // vertex IDs, but preserve the existing intersection error below.
+            if !turned_inside_out && inner_fac != 0.0 {
+                let orig = mesh.verts[b] - mesh.verts[a];
+                let len_sq = orig.len_sq();
+                let ia = inner_map[a].expect("kept-face vertex mapped to inner shell");
+                let ib = inner_map[b].expect("kept-face vertex mapped to inner shell");
+                turned_inside_out = len_sq >= 1e-18
+                    && (out.verts[ib] - out.verts[ia]).dot(orig) < -1e-9 * len_sq;
+            }
         }
     }
 
@@ -444,6 +457,11 @@ pub fn solidify_mesh(
     if out.faces.len() <= 8_000 && crate::boolean::has_self_intersections(&out) {
         return Err(format!(
             "solidify thickness ({thickness}) produces a self-intersecting shell; reduce thickness"
+        ));
+    }
+    if turned_inside_out {
+        return Err(format!(
+            "solidify thickness ({thickness}) turns the inner wall inside out. Reduce the thickness"
         ));
     }
     Ok(out)

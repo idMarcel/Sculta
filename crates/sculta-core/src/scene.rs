@@ -12,7 +12,7 @@ use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
-use crate::mesh::PolyMesh;
+use crate::mesh::{Pivot, PolyMesh};
 use crate::ops;
 use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
@@ -22,6 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
+
+/// What to do about overlapping shells. Only `mirror`, `array` and `radial` take `union=`.
+const OVERLAP_HINT: &str = "Split the shells into separate parts or use union=true with mirror, array or radial.";
 
 #[derive(Debug, Error)]
 pub enum SceneError {
@@ -50,6 +53,7 @@ struct CachedPart {
     self_ix: OnceLock<OverlapCheck>,
     sealed_cavities: OnceLock<usize>,
     features: OnceLock<MeshFeatures>,
+    bad_edges: OnceLock<Option<String>>,
 }
 
 impl CachedPart {
@@ -76,6 +80,7 @@ impl CachedPart {
             self_ix: self_ix_cell,
             sealed_cavities: OnceLock::new(),
             features: OnceLock::new(),
+            bad_edges: OnceLock::new(),
         }
     }
 
@@ -141,6 +146,8 @@ struct SceneSnapshot {
     boolean_approximate: bool,
     parts: BTreeMap<String, Arc<CachedPart>>,
     part_groups: BTreeMap<String, String>,
+    group_pivots: BTreeMap<String, Pivot>,
+    group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -186,6 +193,8 @@ pub struct Observation {
 pub struct Scene {
     parts: BTreeMap<String, Arc<CachedPart>>,
     part_groups: BTreeMap<String, String>,
+    group_pivots: BTreeMap<String, Pivot>,
+    group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -236,6 +245,8 @@ impl Scene {
         Self {
             parts: BTreeMap::new(),
             part_groups: BTreeMap::new(),
+            group_pivots: BTreeMap::new(),
+            group_frames: Arc::default(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
@@ -400,12 +411,17 @@ impl Scene {
     }
 
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
+        let target = Path::new(path_or_key);
         if !self.allow_fs_import {
+            if let Some(hint) = target.extension().and_then(|s| s.to_str()).and_then(crate::import::step_import_hint) {
+                return Err(format!(
+                    "filesystem import disabled in sandboxed mode. {hint}, then attach the GLB as an asset or load it with native sculta"
+                ));
+            }
             return Err(format!(
                 "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
             ));
         }
-        let target = Path::new(path_or_key);
         let extra_roots = self.fs_import_roots();
         if self.fs_import_root.is_none() && extra_roots.is_empty() {
             return Ok(target.to_owned());
@@ -464,13 +480,23 @@ impl Scene {
         path_or_key: &str,
         yup: Option<bool>,
     ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-        let mut parts = if let Some(bytes) = self.assets.get(path_or_key) {
-            crate::import::read_glb_parts_with_groups(bytes, yup)?
+        self.read_scene_parts(path_or_key, yup, None)
+    }
+
+    fn read_scene_parts(
+        &self,
+        path_or_key: &str,
+        yup: Option<bool>,
+        frames: Option<&mut crate::import::GroupFrames>,
+    ) -> Result<Vec<(String, String, PolyMesh)>, String> {
+        let file;
+        let bytes = if let Some(bytes) = self.assets.get(path_or_key) {
+            bytes.as_slice()
         } else {
-            let path = self.resolve_import_path(path_or_key)?;
-            // Use the same bounded file read as single-part imports.
-            crate::import::read_glb_parts_with_groups_file(&path, yup)?
+            file = crate::import::read_glb_file(&self.resolve_import_path(path_or_key)?)?;
+            &file
         };
+        let mut parts = crate::import::read_glb_geometry(bytes, yup, true, frames)?;
         let scale = 1.0 / self.unit.meters_per_unit();
         if scale != 1.0 {
             for (_, _, mesh) in &mut parts {
@@ -478,6 +504,57 @@ impl Scene {
             }
         }
         Ok(parts)
+    }
+
+    /// Place a GLB scene atomically. Optionally retain named rigid parent frames
+    /// for scene export, while keeping all editable geometry in world space.
+    pub fn import_glb_scene(
+        &mut self,
+        path: &str,
+        yup: Option<bool>,
+        keep_frames: bool,
+    ) -> Result<Vec<String>, SceneError> {
+        let mut frames = crate::import::GroupFrames::new();
+        let parts = self.read_scene_parts(path, yup, keep_frames.then_some(&mut frames))
+            .map_err(SceneError::OpFailed)?;
+        for (path, frame) in &mut frames {
+            for t in &mut frame.translation {
+                *t /= self.unit.meters_per_unit();
+            }
+            if self.group_frames.get(path).is_some_and(|old| old != frame) {
+                return Err(SceneError::OpFailed(format!("conflicting group frame '{path}'")));
+            }
+        }
+        let tx = self.begin_transaction();
+        let mut names = Vec::with_capacity(parts.len());
+        for (part, group, mesh) in parts {
+            let placed = self.set_part(part.clone(), mesh).and_then(|_| {
+                if !group.is_empty() || self.part_group(&part).is_some() {
+                    self.set_part_group(&part, &group)?;
+                }
+                Ok(())
+            });
+            if let Err(err) = placed {
+                self.abort_transaction(tx);
+                return Err(err);
+            }
+            // A baked reload owns its incoming paths. Forget only imported
+            // frames and their overrides, leaving plain authored groups alone.
+            if !keep_frames && !self.group_frames.is_empty() {
+                let mut ancestor = Some(group.as_str());
+                while let Some(path) = ancestor {
+                    if Arc::make_mut(&mut self.group_frames).remove(path).is_some() {
+                        self.group_pivots.remove(path);
+                    }
+                    ancestor = path.rsplit_once('/').map(|(parent, _)| parent);
+                }
+            }
+            names.push(part);
+        }
+        if !frames.is_empty() {
+            Arc::make_mut(&mut self.group_frames).extend(frames);
+        }
+        Ok(names)
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
@@ -823,7 +900,7 @@ impl Scene {
         {
             opts.deduplicate = false;
         }
-        let glb = crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
+        let glb = crate::export::write_grouped_scene_glb(&nodes, self.unit, opts, &self.group_transforms())
             .map_err(SceneError::OpFailed)?;
         let extras: Vec<(&str, serde_json::Value)> = self
             .parts
@@ -890,6 +967,9 @@ impl Scene {
         out.eval_warnings = self.eval_warnings.clone();
         out.boolean_approximate = self.boolean_approximate;
         out.unit = self.unit;
+        // As for part pivots, keep explicit world points and resolve bounds on the mapped geometry.
+        out.group_pivots = self.group_pivots.clone();
+        out.group_frames = Arc::clone(&self.group_frames);
 
         for node in self.placed_nodes() {
             let mut mesh = node.world_mesh().into_owned();
@@ -971,7 +1051,8 @@ impl Scene {
                 .export_blueprint_svg_scene_string()
                 .map(String::into_bytes),
             other => Err(SceneError::OpFailed(format!(
-                "unsupported scene export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step, .stp, .png, .svg)"
+                "unsupported scene export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step, .stp, .png, .svg){}",
+                crate::export::export_route_hint(other)
             ))),
         }
     }
@@ -1000,7 +1081,8 @@ impl Scene {
                 Ok(bytes.len())
             }
             _ => Err(SceneError::OpFailed(format!(
-                "unsupported scene export extension '.{ext}' (supported: .glb, .blend, .obj, .3mf, .stl, .step, .png, .svg)"
+                "unsupported scene export extension '.{ext}' (supported: .glb, .blend, .obj, .3mf, .stl, .step, .png, .svg){}",
+                crate::export::export_route_hint(&ext)
             ))),
         }
     }
@@ -1045,6 +1127,8 @@ impl Scene {
             boolean_approximate: self.boolean_approximate,
             parts: self.parts.clone(),
             part_groups: self.part_groups.clone(),
+            group_pivots: self.group_pivots.clone(),
+            group_frames: Arc::clone(&self.group_frames),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
             consumed_operands: self.consumed_operands.clone(),
@@ -1060,6 +1144,8 @@ impl Scene {
         self.boolean_approximate = snap.boolean_approximate;
         self.parts = snap.parts;
         self.part_groups = snap.part_groups;
+        self.group_pivots = snap.group_pivots;
+        self.group_frames = snap.group_frames;
         self.instances = snap.instances;
         self.scalars = snap.scalars;
         self.consumed_operands = snap.consumed_operands;
@@ -1098,15 +1184,22 @@ impl Scene {
     }
 
     pub fn commit_transaction(&mut self, tx: SceneTransaction) {
-        if self.revision > tx.pre_revision
-            || self.unit != tx.pre_snapshot.unit
-            || self.export_settings != tx.pre_snapshot.export_settings
-        {
+        // Each undo pops a snapshot and advances the revision. Compare with
+        // the last state restored by undo, or the starting state for a plain eval.
+        let remaining = self.history.undo_stack.len();
+        let popped = tx.history.undo_stack.len().saturating_sub(remaining);
+        let baseline = tx.history.undo_stack.get(remaining).unwrap_or(&tx.pre_snapshot);
+        let settings_changed = self.unit != baseline.unit || self.export_settings != baseline.export_settings;
+        let edits = self.revision - tx.pre_revision > popped as u64
+            || settings_changed
+            || self.scalars != baseline.scalars;
+
+        if self.revision > tx.pre_revision || settings_changed {
             self.revision = tx.pre_revision + 1;
         }
-        // Push the pre-eval snapshot onto undo_stack unless the script already shrank undo_stack
-        // (e.g. standalone `eval("undo()")`), in which case preserve the user's explicit undo.
-        if self.history.undo_stack.len() >= tx.history.undo_stack.len() {
+        // Queries and standalone undo calls leave no new frame. An edit
+        // following an undo must still be reversible as a single eval.
+        if edits {
             // A scripted rollback may already have pushed one or more frames.
             // Commit the whole eval as one edit, even when history was at capacity.
             self.history.undo_stack = tx.history.undo_stack;
@@ -1273,7 +1366,7 @@ impl Scene {
             return Err(SceneError::InvariantViolation {
                 part: name.to_string(),
                 reason: format!(
-                    "overlapping/self-intersecting multi-shell {kind_label} ({} components overlap; use union=true or separate instances)",
+                    "overlapping/self-intersecting multi-shell {kind_label} ({} components overlap). {OVERLAP_HINT}",
                     inv.components
                 ),
             });
@@ -1509,16 +1602,71 @@ impl Scene {
         Ok(())
     }
 
+    fn group_path(group: &str) -> String {
+        group.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+    }
+
+    /// Set the export origin of a whole group path, including future descendants.
+    pub fn set_group_pivot(&mut self, group: &str, pivot: Pivot) -> Result<(), SceneError> {
+        let path = Self::group_path(group);
+        if path.is_empty() {
+            return Err(SceneError::OpFailed("group pivot requires a non-empty path".into()));
+        }
+        if let Pivot::Point(p) = pivot {
+            if p.iter().any(|v| !(*v as f32).is_finite()) {
+                return Err(SceneError::OpFailed("group pivot exceeds glTF coordinate range".into()));
+            }
+        }
+        if pivot == Pivot::Origin {
+            self.group_pivots.remove(&path);
+        } else {
+            self.group_pivots.insert(path, pivot);
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
+    // A rotated instance can have a tighter box than its transformed prototype AABB.
+    // Visit its vertices once and share the result across all interested ancestors.
+    fn group_transforms(&self) -> BTreeMap<&str, Trs> {
+        let mut frames: BTreeMap<_, _> = self.group_frames.iter()
+            .map(|(path, frame)| (path.as_str(), *frame)).collect();
+        if self.group_pivots.is_empty() {
+            return frames;
+        }
+        let mut bounds = BTreeMap::new();
+        for node in self.placed_nodes() {
+            let mut group = node.group;
+            let mut placed = None;
+            while let Some(path) = group {
+                if matches!(self.group_pivots.get(path), Some(Pivot::Base | Pivot::Center)) {
+                    let bb = placed.get_or_insert_with(|| {
+                        let mut bb = Aabb::empty();
+                        for &v in &node.mesh.verts {
+                            bb.include(node.trs.apply_point(v));
+                        }
+                        bb
+                    });
+                    if bb.is_valid() {
+                        let total = bounds.entry(path).or_insert_with(Aabb::empty);
+                        total.include(bb.min);
+                        total.include(bb.max);
+                    }
+                }
+                group = path.rsplit_once('/').map(|(parent, _)| parent);
+            }
+        }
+        for (path, pivot) in &self.group_pivots {
+            let origin = pivot.resolve_bounds(|| bounds.get(path.as_str()).copied().unwrap_or_else(Aabb::empty));
+            frames.entry(path.as_str()).or_insert(Trs::IDENTITY).translation = [origin.x, origin.y, origin.z];
+        }
+        frames
+    }
+
     /// Assign a hierarchical slash-separated group path (e.g. `"pavilion/drum"`) to an existing part
     /// or instance set. Used by glTF scene export to build clean parent/child node hierarchies.
     pub fn set_part_group(&mut self, name: &str, group: impl AsRef<str>) -> Result<(), SceneError> {
-        let clean: String = group
-            .as_ref()
-            .split('/')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("/");
+        let clean = Self::group_path(group.as_ref());
         let mut found = false;
         if self.parts.contains_key(name) {
             self.consumed_operands.remove(name);
@@ -1583,12 +1731,7 @@ impl Scene {
             let _ = Self::validate_strict_solid(&name, "instance prototype", &proto, &inv, false)?;
         }
         let clean_group = group.and_then(|g| {
-            let s: String = g
-                .split('/')
-                .map(str::trim)
-                .filter(|seg| !seg.is_empty())
-                .collect::<Vec<_>>()
-                .join("/");
+            let s = Self::group_path(&g);
             if s.is_empty() {
                 None
             } else {
@@ -1654,7 +1797,7 @@ impl Scene {
             || sz <= 1e-9
         {
             return Err(SceneError::OpFailed(format!(
-                "box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"
+                "box requires finite dimensions > 1e-9 (sx={sx}, sy={sy}, sz={sz})"
             )));
         }
         let op = self.next_op();
@@ -1768,9 +1911,14 @@ impl Scene {
         at: Vec3,
     ) -> Result<MeshInvariants, SceneError> {
         let op = self.next_op();
-        let mut m = primitives::make_revolve(profile, segs, op).map_err(SceneError::OpFailed)?;
+        let (mut m, warning) = primitives::make_revolve_with_warning(profile, segs, op)
+            .map_err(SceneError::OpFailed)?;
         m.translate(at);
-        self.set_part(name, m)
+        let inv = self.set_part(name, m)?;
+        if let Some(msg) = warning {
+            self.push_warning(msg);
+        }
+        Ok(inv)
     }
 
     #[expect(
@@ -2114,21 +2262,34 @@ impl Scene {
             {
                 all_manifold = false;
                 part_has_issue = true;
-                warnings.push(format!(
+                // Repeated observations of an unchanged part should not sort all its edges again.
+                let diag = entry.bad_edges.get_or_init(|| {
+                    if inv.watertight {
+                        None // A negligible volume alone is not an edge defect.
+                    } else {
+                        crate::boolean::diagnose_bad_edges(&entry.mesh)
+                    }
+                });
+                let mut warning = format!(
                     "part '{name}' invalid solid (WT={} CW={} NM={} B={} vol={:.3e})",
                     inv.watertight,
                     inv.consistent_winding,
                     inv.non_manifold_edges,
                     inv.boundary_edges,
                     inv.volume
-                ));
+                );
+                if let Some(diag) = diag {
+                    warning.push(' ');
+                    warning.push_str(diag);
+                }
+                warnings.push(warning);
             }
             let overlap = entry.overlap_check();
             if overlap == OverlapCheck::Overlap {
                 all_manifold = false;
                 part_has_issue = true;
                 warnings.push(format!(
-                    "part '{name}' has overlapping/self-intersecting shells ({} components; use union=true)",
+                    "part '{name}' has overlapping/self-intersecting shells ({} components). {OVERLAP_HINT}",
                     inv.components
                 ));
             }
@@ -2339,8 +2500,24 @@ impl Scene {
             .collect();
         let total_parts = active_parts.len();
         let total_objs = total_parts + self.instances.len();
+        if total_objs == 0 {
+            findings.push(LintFinding {
+                severity: LintSeverity::Warn,
+                code: "EMPTY_SCENE".into(),
+                part: "scene".into(),
+                message: "no parts or instances to check".into(),
+            });
+        }
         for &(name, entry) in &active_parts {
-            lint_part(name, &entry.inv, || entry.sealed_cavities(), total_objs, opts, &mut findings);
+            lint_part(
+                name,
+                &entry.inv,
+                entry.mesh.placement_count,
+                || entry.sealed_cavities(),
+                total_objs,
+                opts,
+                &mut findings,
+            );
             if entry.inv.is_valid_solid() {
                 if entry.overlap_check() == OverlapCheck::Overlap {
                     findings.push(LintFinding {
@@ -2368,7 +2545,15 @@ impl Scene {
             if let Some(first) = list.first() {
                 let inv = MeshInvariants::compute(&first.mesh);
                 let cavities = || crate::boolean::count_sealed_cavities(&first.mesh);
-                lint_part(inst_name, &inv, cavities, total_objs, opts, &mut findings);
+                lint_part(
+                    inst_name,
+                    &inv,
+                    first.mesh.placement_count,
+                    cavities,
+                    total_objs,
+                    opts,
+                    &mut findings,
+                );
                 if inv.is_valid_solid() {
                     let overlap = if inv.components > 1 {
                         crate::boolean::check_overlapping_components(&first.mesh)
