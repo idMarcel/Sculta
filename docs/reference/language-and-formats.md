@@ -183,13 +183,16 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 | --- | --- | --- | --- |
 | Positions & triangles (`POSITION`, `indices`, mode `4`) | Yes | Yes | Y-up converted to Z-up on import (legacy Z-up GLBs auto-detected; override with `yup=true\|false`), scaled between meters and `Scene.unit`, and vertices welded. |
 | Node hierarchy, world transforms & `EXT_mesh_gpu_instancing` | Baked to world coordinates | Re-emitted per named part/instance | `load()` merges visual primitives into one part. `read_glb_parts()` splits them by visual node and skips `UCX_*` collision and `*_LOD1+` helper nodes. `load_scene()` keeps named ancestors as a `group()` path. A `--scene` export rebuilds those parents with identity transforms by default (see [group origins](#group-origins-in-scene-glbs)). Part names and generated instance names must be distinct. For example, a two-member `inst(..., name="peg")` reserves `peg_0` and `peg_1`. |
-| PBR scalar/color factors (`name`, `baseColorFactor`, `metallicFactor`, `roughnessFactor`, `emissiveFactor`, `doubleSided`, `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`) | Yes | Yes | Linear ↔ display sRGB conversion; `alpha < 1` exports `alphaMode: "BLEND"`. |
+| PBR scalar/color factors (`name`, `baseColorFactor`, `metallicFactor`, `roughnessFactor`, `emissiveFactor`, `doubleSided`, `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`) | Yes | Yes | Linear ↔ display sRGB conversion. Authored translucent colors export as `BLEND`. |
+| Material transparency (`alphaMode`, `alphaCutoff`) | Yes | Yes | Imported `BLEND` and `MASK` survive even with a fully opaque base color factor. A missing mask cutoff defaults to 0.5. `OPAQUE` ignores the alpha factor. |
 | Base-colour and emissive images (`baseColorTexture`, `emissiveTexture`, their `images` and `samplers`) | Yes, as PNG/JPEG bytes when sampled through `TEXCOORD_0` | Yes, unchanged | Images are copied, never decoded or resized. An image sampled through another UV set, stored outside the GLB, or in another format is dropped. A material none of whose faces has UVs is written without its images; faces without UVs in a material that has some get box-projected UVs. |
 | Normal, metallic-roughness and occlusion maps | Dropped | Not exported | |
 | UV coordinates (`TEXCOORD_0`) | Yes | Yes | Imported UVs are kept; `\| unwrap(...)` replaces them with new LSCM UVs. |
 | Normals (`NORMAL`) & tangents (`TANGENT`) | Dropped | Recomputed on export | Export writes flat face normals by default, or angle-weighted smooth normals after `\| smooth(...)`; tangents are not written. |
 | Vertex colors (`COLOR_0`) | Dropped | Not exported | Per-vertex color attributes are not stored in core `PolyMesh`. |
 | Skeletons, skin weights (`JOINTS_0`/`WEIGHTS_0`), morph targets, animations, cameras & lights | Dropped | Not exported | Handled downstream in Blender or dedicated companion tools. |
+
+Rust callers using exhaustive `Material` literals must add `glb_alpha_mode: None` for authored materials. Exhaustive patterns can use `..` to ignore the new field. Older material JSON still loads. To override imported behavior, use `Some(GlbAlphaMode::Blend)`, `Some(GlbAlphaMode::Mask { cutoff: 0.5 })`, or `None` to follow the color factor.
 
 Import safety budgets (`crates/sculta-core/src/import.rs`): 32 MB max file size, 200,000 faces per import, 4,096 mesh instances, and 16,384 node visits.
 
