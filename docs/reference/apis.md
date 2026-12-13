@@ -10,7 +10,7 @@ Exact interface contracts verified against `wrong-nebula/sculta` `v0.4.6` (`crat
 - **Protocol version**: `"2024-11-05"`.
 - **Server identity**: `{ "name": "sculta-mcp", "version": "0.4.6" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
-- **Token budget**: The contributor ceiling is fewer than 800 `o200k` tokens across all four tool definitions.
+- **Token budget**: The contributor target is fewer than 800 `o200k` tokens across all four tool definitions. The current `tools/list` response measures ~1,060 `o200k` tokens, so it is over that target ([measured](../benchmarks.md)).
 - **File-access roots (opt-in)**: start either server with `--root DIR` (repeatable) or `SCULTA_MCP_ROOT=DIR[:DIR]` to confine `eval.out`, `export.path`/`paths`, and `load()`/`import()` files to those folders. Symlinks (including dangling links) are resolved and `..` is collapsed before the check; a request with any path outside the roots is refused whole, before anything is written. Without a root the servers keep their unrestricted behaviour. The native `sculta-mcp`, `sculta-print --mcp` and `sculta-cad --mcp` exit 2 when a root is blank, a `--root` has no folder, or a root is not an existing folder. Recommended whenever an agent can be steered by untrusted content.
 - **Relative paths** in native and npm `sculta-mcp` resolve from the launch folder if it is inside any configured root. When launched outside all configured roots, the server uses the first root for exports and imports. For example, `out: ["b.glb"]` writes `<first-root>/b.glb`.
 - **Session journals** set via `--log` or `SCULTA_MCP_LOG` keep relative paths anchored to the launch folder. If a write fails, the server warns once on stderr and keeps trying to log later calls.
