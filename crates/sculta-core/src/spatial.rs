@@ -538,7 +538,7 @@ fn has_contained_component(mesh: &PolyMesh, other: &[FastTri], bounds: &Aabb) ->
 }
 
 /// Minimum surface distance with flush-contact vs. volumetric-intersection detection,
-/// consistent with `classify_pair_contact` (`lint`).
+/// consistent with `classify_contact` (`lint`).
 pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let bba = a.aabb();
     let bbb = b.aabb();
@@ -563,10 +563,12 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
     let flush_eps = 1e-4 * scale;
     let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
-    let contained = d2.is_finite()
-        && aabb_strictly_overlaps
-        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba));
+    // The overlap can be the entire thickness of an enclosed part. Only use the
+    // flush band to exclude containment when the surfaces actually meet.
     let touching = d2 < contact_eps2;
+    let contained = d2.is_finite()
+        && (aabb_strictly_overlaps || (!touching && bba.overlaps(&bbb, 0.0)))
+        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba));
 
     let (intersecting, flush_contact) = if contained {
         (true, false)
@@ -762,12 +764,17 @@ pub fn classify_contact(
     let (d2, _, _) = closest_surfaces_with_bvh(&tris_a, &tris_b, bvh_b.as_ref(), &bbb);
     let cscale = bba.size().len().max(bbb.size().len()).max(1e-12);
     let contact_eps = (1e-5 * cscale).min(1e-5);
-    let intersecting = d2 < contact_eps * contact_eps
-        || (d2.is_finite()
-            && bba.overlaps(&bbb, 0.0)
-            && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba)));
-
-    if !intersecting {
+    // Use the same surface separation threshold as clearance(). A contained
+    // component with disjoint surfaces cannot be a flush joint.
+    let surface_eps = 1e-12 * cscale;
+    if d2.is_finite()
+        && d2 >= surface_eps * surface_eps
+        && bba.overlaps(&bbb, 0.0)
+        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba))
+    {
+        return (ContactKind::Intersecting, 0.0);
+    }
+    if d2 >= contact_eps * contact_eps {
         let min_dist = d2.sqrt();
         if min_dist > 0.0 && min_dist < grazing_max {
             return (ContactKind::NearGap, min_dist);

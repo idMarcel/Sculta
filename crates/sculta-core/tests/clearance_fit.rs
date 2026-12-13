@@ -1,4 +1,9 @@
-use sculta_core::{math::Vec3, primitives::make_box, spatial::clearance, PolyMesh};
+use sculta_core::{
+    math::Vec3,
+    primitives::make_box,
+    spatial::{classify_contact, clearance, ContactKind},
+    PolyMesh,
+};
 
 fn bar(x: f64, y: f64, z: f64, at: Vec3) -> PolyMesh {
     let mut mesh = make_box(x, y, z, 0);
@@ -105,6 +110,50 @@ fn contained_islands_are_independent_of_order() {
     islands.append_mesh(&inner);
     assert!(clearance(&islands, &outer).intersecting);
     assert!(clearance(&outer, &islands).intersecting);
+}
+
+#[test]
+fn clearance_detects_a_shim_fully_inside_a_long_rail() {
+    for scale in [0.001, 1.0, 1000.0] {
+        let rail = bar(2400.0 * scale, 45.0 * scale, 36.0 * scale, Vec3::ZERO);
+        let shim = bar(15.0 * scale, 12.0 * scale, 0.1 * scale, Vec3::ZERO);
+        for (a, b) in [(&shim, &rail), (&rail, &shim)] {
+            let hit = clearance(a, b);
+            assert!(hit.intersecting, "scale={scale}: {hit:?}");
+            assert!(!hit.flush_contact);
+            assert_eq!(hit.min_distance, 0.0);
+        }
+    }
+}
+
+#[test]
+fn lint_distinguishes_a_buried_shim_from_one_seated_on_the_rail() {
+    let rail = bar(2400.0, 45.0, 36.0, Vec3::ZERO);
+    for (z, want) in [
+        (18.05, ContactKind::FlushContact),
+        (18.15, ContactKind::NearGap),
+        (17.9, ContactKind::Intersecting),
+    ] {
+        let shim = bar(15.0, 12.0, 0.1, Vec3::new(0.0, 0.0, z));
+        for (a, b) in [(&shim, &rail), (&rail, &shim)] {
+            let (kind, distance) = classify_contact(a, b, 0.0, Some(0.2));
+            assert_eq!(kind, want, "z={z}");
+            assert_eq!(distance == 0.0, want != ContactKind::NearGap);
+        }
+    }
+}
+
+#[test]
+fn thin_part_in_an_open_slot_is_clear_despite_overlapping_bounds() {
+    let mut rails = bar(2400.0, 8.0, 36.0, Vec3::new(0.0, -12.0, 0.0));
+    rails.append_mesh(&bar(2400.0, 8.0, 36.0, Vec3::new(0.0, 12.0, 0.0)));
+    let shim = bar(15.0, 12.0, 0.1, Vec3::ZERO);
+    for (a, b) in [(&shim, &rails), (&rails, &shim)] {
+        let hit = clearance(a, b);
+        assert!(!hit.intersecting && !hit.flush_contact);
+        assert!((hit.min_distance - 2.0).abs() < 1e-10);
+        assert_eq!(classify_contact(a, b, 0.0, Some(0.2)).0, ContactKind::Disjoint);
+    }
 }
 
 #[test]
