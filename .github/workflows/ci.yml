@@ -43,7 +43,10 @@ jobs:
       - name: Install Binaryen (wasm-opt)
         run: sudo apt-get update && sudo apt-get install -y binaryen
       - name: Build WASM and run npm smoke tests
-        run: npm run build:wasm && npm test
+        # Build the native CLI/MCP first: npm_smoke compares WASM against
+        # target/release/sculta{,-mcp} when present, and rust-cache can
+        # restore a stale binary from an older main.
+        run: cargo build --locked --release -p sculta-cli -p sculta-mcp && npm run build:wasm && npm test
 
   local-path-guard:
     name: Local path guard
