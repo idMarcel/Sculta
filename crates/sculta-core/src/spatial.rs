@@ -561,13 +561,15 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
     let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
     let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
-    let flush_eps = 1e-4 * scale;
+    // Extending a support must not increase the penetration tolerance of a small insert.
+    let joint_scale = bba.size().len().min(bbb.size().len());
+    let flush_eps = 1e-4 * joint_scale;
     let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
-    // The overlap can be the entire thickness of an enclosed part. Only use the
-    // flush band to exclude containment when the surfaces actually meet.
+    // A boundary vertex cannot witness containment when the surfaces meet.
     let touching = d2 < contact_eps2;
     let contained = d2.is_finite()
-        && (aabb_strictly_overlaps || (!touching && bba.overlaps(&bbb, 0.0)))
+        && !touching
+        && bba.overlaps(&bbb, 0.0)
         && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba));
 
     let (intersecting, flush_contact) = if contained {
@@ -575,12 +577,12 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     } else if !touching {
         (false, false)
     } else if !aabb_strictly_overlaps {
-        // AABBs overlap by <= 1e-4*scale along at least one axis: flush mating contact.
+        // AABBs overlap by at most the flush tolerance along at least one axis.
         (false, true)
     } else {
         let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
         let bvh_a = SpatialBvh::build(&tris_a);
-        if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale) {
+        if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, joint_scale) {
             (true, false)
         } else {
             (false, true)
@@ -718,7 +720,8 @@ fn has_deep_penetration(
                 continue;
             }
             let p_in = c - n * (nudge / nl);
-            if is_strictly_inside(p_in, dst, dst_bvh, dst_bb) {
+            // An inward step can cross a thin wall and land outside the source solid.
+            if is_strictly_inside(p_in, dst, dst_bvh, dst_bb) && point_inside_tris(src, p_in) {
                 return true;
             }
         }
@@ -783,18 +786,19 @@ pub fn classify_contact(
     }
 
     // Disambiguate flush mating contact vs volumetric interpenetration:
-    // if AABBs overlap by <= 1e-4*scale along any axis, the parts only touch along a plane.
+    // Use the same joint scale as clearance(), independent of the near-gap range.
     let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
     let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
     let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
-    let flush_eps = 1e-4 * scale;
+    let joint_scale = bba.size().len().min(bbb.size().len());
+    let flush_eps = 1e-4 * joint_scale;
     if ov_x <= flush_eps || ov_y <= flush_eps || ov_z <= flush_eps {
         return (ContactKind::FlushContact, 0.0);
     }
 
     let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
     let bvh_a = SpatialBvh::build(&tris_a);
-    if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale) {
+    if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, joint_scale) {
         (ContactKind::Intersecting, 0.0)
     } else {
         (ContactKind::FlushContact, 0.0)
