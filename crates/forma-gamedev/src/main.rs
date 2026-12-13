@@ -9,10 +9,10 @@
 use forma_gamedev::{
     audit_game_mesh, audit_game_scene, batch_compile_paths, build_asset_manifest,
     compile_game_mesh, compile_game_scene, generate_colliders_capped, generate_godot_tscn,
-    generate_lod_chain, load_game_path_or_inline, mcp, parse_variant_spec, split_kit_scene, AoMode,
-    BakeOptions, BatchOptions, ColliderKind, CompileOptions, GameEngine, LoadedGameInput,
-    LodOptions, MaterialVariant, PivotMode, QaOptions, QaStatus, SocketSpec, SplitKitOptions,
-    TrimSheetLayout, Uv0Mode, DEFAULT_FWN_POWER, DEFAULT_MAX_HULL_VERTS,
+    generate_lod_chain, load_game_path_or_inline, mcp, parse_variant_spec, relative_resource_path,
+    split_kit_scene, AoMode, BakeOptions, BatchOptions, ColliderKind, CompileOptions, GameEngine,
+    LoadedGameInput, LodOptions, MaterialVariant, PivotMode, QaOptions, QaStatus, SocketSpec,
+    SplitKitOptions, TrimSheetLayout, Uv0Mode, DEFAULT_FWN_POWER, DEFAULT_MAX_HULL_VERTS,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -76,9 +76,7 @@ fn parse_ratios_csv(raw: &str) -> Result<Vec<f64>, String> {
         if t.is_empty() {
             continue;
         }
-        let v: f64 = t
-            .parse()
-            .map_err(|_| format!("invalid LOD ratio '{t}'"))?;
+        let v: f64 = t.parse().map_err(|_| format!("invalid LOD ratio '{t}'"))?;
         out.push(v);
     }
     Ok(out)
@@ -138,9 +136,10 @@ fn run_check(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--max-tris" => match next_arg(args, &mut i, "--max-tris")
-                .and_then(|s| s.parse::<usize>().map_err(|_| format!("invalid --max-tris '{s}'")))
-            {
+            "--max-tris" => match next_arg(args, &mut i, "--max-tris").and_then(|s| {
+                s.parse::<usize>()
+                    .map_err(|_| format!("invalid --max-tris '{s}'"))
+            }) {
                 Ok(v) => max_tris = Some(v),
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -354,9 +353,10 @@ fn run_compile(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--box-uv" => match next_arg(args, &mut i, "--box-uv")
-                .and_then(|s| s.parse::<f64>().map_err(|_| format!("invalid --box-uv '{s}'")))
-            {
+            "--box-uv" => match next_arg(args, &mut i, "--box-uv").and_then(|s| {
+                s.parse::<f64>()
+                    .map_err(|_| format!("invalid --box-uv '{s}'"))
+            }) {
                 Ok(v) => box_uv = Some(v),
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -365,9 +365,10 @@ fn run_compile(args: &[String]) -> ExitCode {
             },
             "--uv1" => uv1_override = Some(true),
             "--no-uv1" => uv1_override = Some(false),
-            "--uv1-res" => match next_arg(args, &mut i, "--uv1-res")
-                .and_then(|s| s.parse::<u32>().map_err(|_| format!("invalid --uv1-res '{s}'")))
-            {
+            "--uv1-res" => match next_arg(args, &mut i, "--uv1-res").and_then(|s| {
+                s.parse::<u32>()
+                    .map_err(|_| format!("invalid --uv1-res '{s}'"))
+            }) {
                 Ok(v) => uv1_res = Some(v),
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -388,9 +389,10 @@ fn run_compile(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--ao-rays" => match next_arg(args, &mut i, "--ao-rays")
-                .and_then(|s| s.parse::<usize>().map_err(|_| format!("invalid --ao-rays '{s}'")))
-            {
+            "--ao-rays" => match next_arg(args, &mut i, "--ao-rays").and_then(|s| {
+                s.parse::<usize>()
+                    .map_err(|_| format!("invalid --ao-rays '{s}'"))
+            }) {
                 Ok(v) => {
                     bake_ao = true;
                     ao_rays = v;
@@ -412,9 +414,10 @@ fn run_compile(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--bake-maps" => match next_arg(args, &mut i, "--bake-maps")
-                .and_then(|s| s.parse::<u32>().map_err(|_| format!("invalid --bake-maps '{s}'")))
-            {
+            "--bake-maps" => match next_arg(args, &mut i, "--bake-maps").and_then(|s| {
+                s.parse::<u32>()
+                    .map_err(|_| format!("invalid --bake-maps '{s}'"))
+            }) {
                 Ok(v) => bake_maps_res = Some(v),
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -550,6 +553,15 @@ fn run_compile(args: &[String]) -> ExitCode {
     opts.max_hulls = max_hulls;
     opts.max_hull_verts = max_hull_verts;
     opts.sockets = sockets;
+    if engine == GameEngine::Godot {
+        opts.embed_colliders = tscn_out.is_none();
+        opts.embed_sockets = opts.embed_colliders;
+        if tscn_out.is_none() && !opts.lod_ratios.is_empty() {
+            eprintln!(
+                "warning: Godot draws every LOD mesh at once without --tscn visibility ranges"
+            );
+        }
+    }
 
     let compiled = match loaded {
         LoadedGameInput::Mesh(m) => compile_game_mesh(&m, &opts),
@@ -583,10 +595,10 @@ fn run_compile(args: &[String]) -> ExitCode {
     if let Some(tp) = &tscn_out {
         let tscn = generate_godot_tscn(
             &compiled.report.asset_name,
-            glb_name,
+            &relative_resource_path(Path::new(tp), p),
             &compiled.colliders,
             &opts.sockets,
-            compiled.report.pivot_offset,
+            &compiled.report,
         );
         if let Err(e) = std::fs::write(tp, tscn) {
             eprintln!("error: failed to write '{tp}': {e}");
@@ -906,9 +918,10 @@ fn run_batch(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--jobs" | "-j" => match next_arg(args, &mut i, "--jobs")
-                .and_then(|s| s.parse::<usize>().map_err(|_| format!("invalid --jobs '{s}'")))
-            {
+            "--jobs" | "-j" => match next_arg(args, &mut i, "--jobs").and_then(|s| {
+                s.parse::<usize>()
+                    .map_err(|_| format!("invalid --jobs '{s}'"))
+            }) {
                 Ok(v) => jobs = v,
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -916,9 +929,10 @@ fn run_batch(args: &[String]) -> ExitCode {
                 }
             },
             "--quantize" => quantize = true,
-            "--bake-maps" => match next_arg(args, &mut i, "--bake-maps")
-                .and_then(|s| s.parse::<u32>().map_err(|_| format!("invalid --bake-maps '{s}'")))
-            {
+            "--bake-maps" => match next_arg(args, &mut i, "--bake-maps").and_then(|s| {
+                s.parse::<u32>()
+                    .map_err(|_| format!("invalid --bake-maps '{s}'"))
+            }) {
                 Ok(v) => bake_maps_res = Some(v),
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -1116,18 +1130,18 @@ fn run_split(args: &[String]) -> ExitCode {
                 }
             },
             "--palette-uv" => uv0_mode = Uv0Mode::Palette,
-            "--trim-sheet" => match next_arg(args, &mut i, "--trim-sheet")
-                .and_then(load_trim_sheet_arg)
-            {
-                Ok(l) => {
-                    uv0_mode = Uv0Mode::TrimSheet;
-                    trim_sheet = Some(l);
+            "--trim-sheet" => {
+                match next_arg(args, &mut i, "--trim-sheet").and_then(load_trim_sheet_arg) {
+                    Ok(l) => {
+                        uv0_mode = Uv0Mode::TrimSheet;
+                        trim_sheet = Some(l);
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(2);
+                    }
                 }
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ExitCode::from(2);
-                }
-            },
+            }
             "--weighted-normals" => weighted_normals = true,
             "--quantize" => quantize = true,
             "--lods" => match next_arg(args, &mut i, "--lods").and_then(parse_ratios_csv) {
@@ -1160,9 +1174,10 @@ fn run_split(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--jobs" | "-j" => match next_arg(args, &mut i, "--jobs")
-                .and_then(|s| s.parse::<usize>().map_err(|_| format!("invalid --jobs '{s}'")))
-            {
+            "--jobs" | "-j" => match next_arg(args, &mut i, "--jobs").and_then(|s| {
+                s.parse::<usize>()
+                    .map_err(|_| format!("invalid --jobs '{s}'"))
+            }) {
                 Ok(v) => jobs = v,
                 Err(msg) => {
                     eprintln!("error: {msg}");

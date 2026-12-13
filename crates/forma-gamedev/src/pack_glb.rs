@@ -24,9 +24,7 @@ use crate::lod::{generate_lod_chain, LodOptions, LodSummary};
 use crate::materials::{
     build_palette_uv_atlas, MaterialVariant, PaletteAtlas, PaletteAtlasSummary,
 };
-use crate::normals::{
-    compute_face_weighted_normals, DEFAULT_FWN_POWER, DEFAULT_FWN_SMOOTH_DEG,
-};
+use crate::normals::{compute_face_weighted_normals, DEFAULT_FWN_POWER, DEFAULT_FWN_SMOOTH_DEG};
 use crate::trim::{project_trim_sheet_uv0, TrimSheetLayout, TrimSheetReport};
 use crate::uvs::{
     compute_triangle_tangents, generate_lightmap_uv1, measure_texel_density, project_box_uv0,
@@ -78,6 +76,11 @@ pub struct CompileOptions {
     pub concavity_threshold: f64,
     /// Named attachment sockets (`SOCKET_<name>`).
     pub sockets: Vec<SocketSpec>,
+    /// Write collider nodes into the `.glb`. Turned off when a Godot `.tscn` sidecar
+    /// carries the shapes, so the imported scene does not collide twice.
+    pub embed_colliders: bool,
+    /// Write `SOCKET_` nodes into the `.glb`. Off when a Godot `.tscn` carries them as Marker3D.
+    pub embed_sockets: bool,
     /// Emit `KHR_materials_unlit` on materials (for baked-lighting / stylized / retro assets).
     pub unlit: bool,
     /// Compute exact pre-triangulation Face-Weighted Normals (`area^p`) on Forma `PolyMesh` n-gons
@@ -117,6 +120,8 @@ impl CompileOptions {
             max_hull_verts: DEFAULT_MAX_HULL_VERTS,
             concavity_threshold: 0.08,
             sockets: Vec::new(),
+            embed_colliders: true,
+            embed_sockets: true,
             unlit: false,
             weighted_normals: false,
             weighted_normal_power: DEFAULT_FWN_POWER,
@@ -132,6 +137,8 @@ pub struct CompileReport {
     pub asset_name: String,
     pub pivot: PivotMode,
     pub pivot_offset: [f64; 3],
+    /// Bounding-box diagonal of LOD0 in model units, used to place LOD switch distances.
+    pub lod0_extent: f64,
     pub glb_bytes: usize,
     pub quantized: bool,
     pub weighted_normals: bool,
@@ -245,10 +252,7 @@ pub fn merge_parts_non_boolean(parts: &[&PolyMesh]) -> PolyMesh {
             for vi in &mut nf.verts {
                 *vi += base_v;
             }
-            nf.mat_id = local_to_global
-                .get(f.mat_id as usize)
-                .copied()
-                .unwrap_or(0);
+            nf.mat_id = local_to_global.get(f.mat_id as usize).copied().unwrap_or(0);
             nf.surface = None;
             out.faces.push(nf);
         }
@@ -791,8 +795,11 @@ impl GlbBuilder {
         palette: &PaletteAtlas,
         unlit: bool,
     ) -> usize {
-        let alb_tex =
-            self.push_png_texture_with_sampler(&format!("{name}_palette"), &palette.albedo_png, true);
+        let alb_tex = self.push_png_texture_with_sampler(
+            &format!("{name}_palette"),
+            &palette.albedo_png,
+            true,
+        );
         let orm_tex = self.push_png_texture_with_sampler(
             &format!("{name}_palette_orm"),
             &palette.orm_png,
@@ -852,10 +859,7 @@ impl GlbBuilder {
             root.insert("extensionsUsed".into(), json!(self.extensions_used));
         }
         if !self.extensions_required.is_empty() {
-            root.insert(
-                "extensionsRequired".into(),
-                json!(self.extensions_required),
-            );
+            root.insert("extensionsRequired".into(), json!(self.extensions_required));
         }
         if !self.variant_names.is_empty() {
             let var_objs: Vec<Value> = self
@@ -1088,7 +1092,9 @@ fn pack_visual_mesh(
 
         // Compute tangents BEFORE vertex-cache reordering (zeux/meshoptimizer#527 + Hullyeah PR #8)
         let mut tangents = if cfg.generate_tangents {
-            Some(compute_triangle_tangents(&positions, &normals, &uv0s, &indices))
+            Some(compute_triangle_tangents(
+                &positions, &normals, &uv0s, &indices,
+            ))
         } else {
             None
         };
@@ -1541,7 +1547,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
     }
 
     // Pack collider nodes (Godot suffix on BOTH node name and mesh name!)
-    for col in &colliders {
+    for col in colliders.iter().filter(|_| opts.embed_colliders) {
         let col_mesh_idx = pack_collider_mesh(&mut builder, &col.name, &col.mesh);
         let n_idx = builder.nodes.len();
         builder.nodes.push(json!({
@@ -1561,6 +1567,10 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
     let mut socket_names = Vec::with_capacity(opts.sockets.len());
     for sock in &opts.sockets {
         let sname = opts.engine.format_socket_name(&sock.name);
+        socket_names.push(sname.clone());
+        if !opts.embed_sockets {
+            continue;
+        }
         let p = Vec3::new(sock.position[0], sock.position[1], sock.position[2]) + pivot_delta;
         let t = forma_to_gltf_pos(p);
         let n_idx = builder.nodes.len();
@@ -1570,7 +1580,6 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
             "extras": { "forma_role": "socket" }
         }));
         child_node_indices.push(n_idx);
-        socket_names.push(sname.clone());
         node_names.push(sname);
     }
 
@@ -1599,6 +1608,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
         asset_name: opts.asset_name.clone(),
         pivot: opts.pivot,
         pivot_offset: [pivot_delta.x, pivot_delta.y, pivot_delta.z],
+        lod0_extent: bbox_diagonal(&working),
         glb_bytes: glb.len(),
         quantized: opts.quantize,
         weighted_normals: opts.weighted_normals,
@@ -1630,6 +1640,21 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
         colliders,
         baked_maps,
     })
+}
+
+fn bbox_diagonal(mesh: &PolyMesh) -> f64 {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in &mesh.verts {
+        for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+            lo[i] = lo[i].min(c);
+            hi[i] = hi[i].max(c);
+        }
+    }
+    (0..3)
+        .map(|i| (hi[i] - lo[i]).max(0.0).powi(2))
+        .sum::<f64>()
+        .sqrt()
 }
 
 /// Compile all named parts of a Forma `Scene` into one engine-ready `.glb` via non-boolean

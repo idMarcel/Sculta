@@ -217,7 +217,10 @@ pub fn audit_game_mesh(mesh: &PolyMesh, opts: &QaOptions) -> Result<GameQaReport
             id: "degenerate_tris".into(),
             status: QaStatus::Warn,
             summary: format!("{degenerate_tris} degenerate/sliver triangle(s) detected"),
-            hint: Some("Clean tiny bevel slivers or decimate slightly to avoid physics/tangent artifacts.".into()),
+            hint: Some(
+                "Clean tiny bevel slivers or decimate slightly to avoid physics/tangent artifacts."
+                    .into(),
+            ),
         }
     });
 
@@ -296,7 +299,10 @@ pub fn audit_game_mesh(mesh: &PolyMesh, opts: &QaOptions) -> Result<GameQaReport
                 "Suspicious max extent {:.4} m (expected 0.001 m..200 m)",
                 max_extent
             ),
-            hint: Some("Verify units (glTF uses meters; millimeter CAD parts should be scaled by 0.001).".into()),
+            hint: Some(
+                "Verify units (glTF uses meters; millimeter CAD parts should be scaled by 0.001)."
+                    .into(),
+            ),
         }
     });
 
@@ -323,8 +329,14 @@ pub fn audit_game_mesh(mesh: &PolyMesh, opts: &QaOptions) -> Result<GameQaReport
         QaCheck {
             id: "pivot_grounding".into(),
             status: QaStatus::Warn,
-            summary: format!("Base sits at Z={:.4} m (not grounded on Z=0)", inv.bbox_min[2]),
-            hint: Some("Use `--pivot bottom_center` for grounded props or `--pivot center` for pickups.".into()),
+            summary: format!(
+                "Base sits at Z={:.4} m (not grounded on Z=0)",
+                inv.bbox_min[2]
+            ),
+            hint: Some(
+                "Use `--pivot bottom_center` for grounded props or `--pivot center` for pickups."
+                    .into(),
+            ),
         }
     });
 
