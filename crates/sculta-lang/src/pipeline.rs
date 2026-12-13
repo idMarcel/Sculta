@@ -1,7 +1,7 @@
 //! Sculta-Pipe: Declarative pipeline modeling dialect (`name = prim(...) | op(...)`).
 //!
 //! Grammar overview:
-//!   stmt  := ID '=' expr | expr
+//!   stmt  := ID '=' expr | expr | 'assert' num-expr cmp-op num-expr [',' string]
 //!   expr  := pipe_item ('|' pipe_item)*
 //!   item  := call | ID | scalar_expr | tuple | list
 //!   call  := ID '(' [arg (',' arg)*] ')'
@@ -35,6 +35,12 @@ enum Tok {
     RBracket,
     Comma,
     Eq,
+    EqEq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
     Pipe,
     Plus,
     Minus,
@@ -58,6 +64,12 @@ impl Tok {
             Tok::RBracket => "']'".into(),
             Tok::Comma => "','".into(),
             Tok::Eq => "'='".into(),
+            Tok::EqEq => "'=='".into(),
+            Tok::Ne => "'!='".into(),
+            Tok::Lt => "'<'".into(),
+            Tok::Le => "'<='".into(),
+            Tok::Gt => "'>'".into(),
+            Tok::Ge => "'>='".into(),
             Tok::Pipe => "'|'".into(),
             Tok::Plus => "'+'".into(),
             Tok::Minus => "'-'".into(),
@@ -148,8 +160,39 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 i += 1;
             }
             '=' => {
-                out.push((Tok::Eq, line));
-                i += 1;
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::EqEq, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Eq, line));
+                    i += 1;
+                }
+            }
+            '<' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::Le, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Lt, line));
+                    i += 1;
+                }
+            }
+            '>' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::Ge, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Gt, line));
+                    i += 1;
+                }
+            }
+            '!' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::Ne, line));
+                    i += 2;
+                } else {
+                    return Err(format!("line {line}: unexpected character '!'"));
+                }
             }
             '|' => {
                 out.push((Tok::Pipe, line));
@@ -1275,6 +1318,13 @@ impl<'a> Parser<'a> {
         {
             return self.parse_def_stmt();
         }
+        // Check `assert <num-expr> <op> <num-expr> [, "message"]` (#132 phase 1).
+        // Comparison operators tokenize but are only consumed here.
+        if matches!(self.peek(), Tok::Ident(s) if s == "assert")
+            && !matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::Eq))
+        {
+            return self.parse_assert_stmt(stmt_line);
+        }
         if matches!(
             self.toks.get(self.pos..self.pos + 3),
             Some([(Tok::Ident(f), _), (Tok::Ident(_), _), (Tok::Ident(inkw), _)])
@@ -1391,6 +1441,53 @@ impl<'a> Parser<'a> {
                 ));
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// `assert <num-expr> <op> <num-expr> [, "message"]` with `<op>` one of
+    /// `< <= > >= == !=` (#132 phase 1). A failed assert is an ordinary eval
+    /// error, so the script's transaction rolls back as for any other error.
+    /// `==` is an exact compare; NaN fails every operator except `!=`.
+    fn parse_assert_stmt(&mut self, stmt_line: usize) -> Result<(), String> {
+        self.bump(); // 'assert'
+        let ctx = format!("line {stmt_line}: assert");
+        let lhs = self.parse_add()?;
+        let op = match self.bump() {
+            Tok::Lt => "<",
+            Tok::Le => "<=",
+            Tok::Gt => ">",
+            Tok::Ge => ">=",
+            Tok::EqEq => "==",
+            Tok::Ne => "!=",
+            other => return Err(format!(
+                "{ctx}: expected one of <, <=, >, >=, ==, != after the assert expression, got {}",
+                other.describe()
+            )),
+        };
+        let rhs = self.parse_add()?;
+        let message = if matches!(self.peek(), Tok::Comma) {
+            self.bump();
+            let m = self.parse_add()?;
+            Some(m.as_str(&ctx)?.to_string())
+        } else {
+            None
+        };
+        let l = lhs.as_num(&ctx)?;
+        let r = rhs.as_num(&ctx)?;
+        let holds = match op {
+            "<" => l < r,
+            "<=" => l <= r,
+            ">" => l > r,
+            ">=" => l >= r,
+            "==" => l == r,
+            _ => l != r,
+        };
+        if !holds {
+            return Err(match message {
+                Some(m) => format!("line {stmt_line}: assert failed: {m} ({l} {op} {r})"),
+                None => format!("line {stmt_line}: assert failed: {l} {op} {r}"),
+            });
         }
         Ok(())
     }

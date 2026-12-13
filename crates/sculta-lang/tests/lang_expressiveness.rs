@@ -889,3 +889,53 @@ fn test_torus_rejects_minor_radius_not_below_major() {
     let (s, _) = eval_strict("ring = torus(1, 0.99)");
     assert!(s.get_part("ring").is_ok());
 }
+
+#[test]
+fn test_assert_statement_pass_fail_and_rollback() {
+    // Passing asserts: scalars, every operator, queries, and a message.
+    let (s, _) = eval_strict(
+        "w = 0.04\nassert w * 2 <= 0.1\nassert 1 < 2\nassert 2 > 1\nassert 2 >= 2\nassert 2 == 1 + 1\nassert 2 != 3\nb = box(1, 1, 1)\nassert clearance(b, b) >= 0\nassert section(b, 0) > 0.002, \"b is cut at z=0\"",
+    );
+    assert!(s.get_part("b").is_ok());
+
+    // Failing asserts name both values; the message form leads with the message.
+    let mut s2 = Scene::new();
+    let err = eval_script(&mut s2, Dialect::Pipe, "assert 0.08 <= 0.05").expect_err("0.08 <= 0.05");
+    assert_eq!(err, "line 1: assert failed: 0.08 <= 0.05");
+    let err = eval_script(
+        &mut s2,
+        Dialect::Pipe,
+        "f = box(2, 2, 2)\nassert section(f, 5) > 0.002, \"flange is cut at z=0\"",
+    )
+    .expect_err("section past the part");
+    assert_eq!(err, "line 2: assert failed: flange is cut at z=0 (0 > 0.002)");
+
+    // A failed assert rolls back the whole script: parts made earlier in the
+    // same eval disappear, parts from earlier evals stay.
+    let mut s3 = Scene::new();
+    eval_script(&mut s3, Dialect::Pipe, "keep = box(1, 1, 1)").unwrap();
+    let err = eval_script(
+        &mut s3,
+        Dialect::Pipe,
+        "newp = cyl(0.5, 1)\nassert newp <= 0",
+    )
+    .expect_err("mesh compared to a number");
+    assert!(err.contains("expected number"), "{err}");
+    assert!(s3.get_part("keep").is_ok());
+    assert!(s3.get_part("newp").is_err());
+    let err =
+        eval_script(&mut s3, Dialect::Pipe, "newp = cyl(0.5, 1)\nassert 1 > 2").expect_err("1 > 2");
+    assert_eq!(err, "line 2: assert failed: 1 > 2");
+    assert!(s3.get_part("keep").is_ok());
+    assert!(s3.get_part("newp").is_err(), "failed assert must roll back newp");
+
+    // No operator, and comparisons outside assert, are rejected clearly.
+    let err = eval_script(&mut s3, Dialect::Pipe, "assert 1").expect_err("bare assert");
+    assert!(err.contains("expected one of <, <=, >, >=, ==, !="), "{err}");
+    let err = eval_script(&mut s3, Dialect::Pipe, "v = 1 < 2").expect_err("comparison in expr");
+    assert!(err.contains("unexpected '<'"), "{err}");
+
+    // `assert` stays usable as a variable name, like `def`.
+    let (s4, _) = eval_strict("assert = 5\nv = assert + 1");
+    assert_eq!(s4.get_scalar("v"), Some(6.0));
+}

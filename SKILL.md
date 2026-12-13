@@ -123,6 +123,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `del("name")` — remove a named part from the scene.
   - `section(part, z)` — returns 2D cross-section loop count & area at plane `Z`.
   - `clearance(a, b)` — returns exact minimum 3D distance between parts `a` and `b`.
+  - `assert <num-expr> <op> <num-expr> [, "message"]` — 1-line contract (`op`: `< <= > >= == !=`, `==` exact). A failed assert stops the eval with both values shown and rolls back the whole script, e.g. `assert clearance(shaft, bore) >= 0.005` or `assert section(flange, 0) > 0, "flange is cut at z=0"`.
 - **Advanced Topics (load via `sculta spec --topic <name>` or MCP `inspect({ topic })`):**
   - `deform`: `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"|"twist"|"taper"|"curve"|"lattice", ...)`
   - `curves`: `bezier([...])`, `nurbs([...])`, `sweep(profile2d, path3d, scale_end=, twist=)`
