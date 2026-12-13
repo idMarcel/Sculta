@@ -2614,7 +2614,7 @@ impl Scene {
                 });
             }
         }
-        entries.sort_by(|a, b| {
+        entries.sort_unstable_by(|a, b| {
             a.bounds
                 .min
                 .x
@@ -2660,7 +2660,7 @@ impl Scene {
                 }
             }
         }
-        candidate_pairs.sort_by(|&(i1, j1), &(i2, j2)| {
+        candidate_pairs.sort_unstable_by(|&(i1, j1), &(i2, j2)| {
             entries[i1]
                 .name
                 .cmp(entries[i2].name)
