@@ -1100,3 +1100,42 @@ load_scene("arm.glb")"#).unwrap();
     eval_script(&mut baked, Dialect::Pipe, r#"load_scene("arm.glb")"#).unwrap();
     assert_eq!(s.export_scene_glb_bytes(true).unwrap(), baked.export_scene_glb_bytes(true).unwrap());
 }
+
+#[test]
+fn array_and_radial_counts_clamp_with_warning_instead_of_error() {
+    let mut s = Scene::new();
+    let obs = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1) | array(300, (2, 0, 0))").unwrap();
+    assert!(
+        obs.warnings.iter().any(|w| w.contains("array: count=300 clamped to 256")),
+        "expected array clamp warning, got {:?}",
+        obs.warnings
+    );
+    let mut s = Scene::new();
+    let obs = eval_script(&mut s, Dialect::Pipe, "p = box(0.1, 0.1, 0.1) | radial(300, r=50)").unwrap();
+    assert!(
+        obs.warnings.iter().any(|w| w.contains("radial: count=300 clamped to 256")),
+        "expected radial clamp warning, got {:?}",
+        obs.warnings
+    );
+    let mut s = Scene::new();
+    let obs = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1) | array(3, (2, 0, 0))").unwrap();
+    assert!(obs.warnings.is_empty(), "in-range array should not warn: {:?}", obs.warnings);
+}
+
+#[test]
+fn smooth_angle_and_decimate_faces_clamp_with_warning() {
+    let mut s = Scene::new();
+    let obs = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1) | smooth(999)").unwrap();
+    assert!(
+        obs.warnings.iter().any(|w| w.contains("smooth: angle=999 clamped to 180")),
+        "expected smooth clamp warning, got {:?}",
+        obs.warnings
+    );
+    let mut s = Scene::new();
+    let obs = eval_script(&mut s, Dialect::Pipe, "p = sphere(1) | decimate(faces=1)").unwrap();
+    assert!(
+        obs.warnings.iter().any(|w| w.contains("decimate: faces=1 clamped to 4")),
+        "expected decimate clamp warning, got {:?}",
+        obs.warnings
+    );
+}

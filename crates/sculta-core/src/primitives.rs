@@ -1625,11 +1625,60 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
             '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
             '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
             ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+            '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+            '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
+            ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
+            ';' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000],
+            '\'' => [0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000],
+            '"' => [0b01010, 0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000],
+            '/' => [0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000],
+            '\\' => [0b10000, 0b10000, 0b01000, 0b00100, 0b00010, 0b00001, 0b00001],
+            '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+            ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+            '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+            ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+            '+' => [0b00000, 0b00100, 0b00100, 0b01110, 0b00100, 0b00100, 0b00000],
+            '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+            '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+            '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+            '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
+            '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10110, 0b10000, 0b01110],
+            '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
+            '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+            '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+            '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+            '~' => [0b00000, 0b00000, 0b01001, 0b10110, 0b00000, 0b00000, 0b00000],
+            '`' => [0b00100, 0b00100, 0b00010, 0b00000, 0b00000, 0b00000, 0b00000],
+            '^' => [0b00100, 0b01010, 0b10001, 0b00000, 0b00000, 0b00000, 0b00000],
+            '{' => [0b00010, 0b00100, 0b00100, 0b01100, 0b00100, 0b00100, 0b00010],
+            '}' => [0b01000, 0b00100, 0b00100, 0b00110, 0b00100, 0b00100, 0b01000],
+            '$' => [0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100],
             _ => [0; 7],
         }
     };
 
-    let chars: Vec<char> = text.chars().collect();
+    // Fold accented Latin letters to their base letter (café -> CAFE) so common
+    // European text renders instead of erroring; ß/æ/œ expand to two cells.
+    let mut folded = String::new();
+    for ch in text.chars() {
+        match ch {
+            'ß' => folded.push_str("SS"),
+            'æ' | 'Æ' => folded.push_str("AE"),
+            'œ' | 'Œ' => folded.push_str("OE"),
+            'à'..='å' | 'À'..='Å' => folded.push('A'),
+            'è'..='ë' | 'È'..='Ë' => folded.push('E'),
+            'ì'..='ï' | 'Ì'..='Ï' => folded.push('I'),
+            'ò'..='ö' | 'Ò'..='Ö' | 'ø' | 'Ø' => folded.push('O'),
+            'ù'..='ü' | 'Ù'..='Ü' => folded.push('U'),
+            'ý' | 'ÿ' | 'Ý' => folded.push('Y'),
+            'ñ' | 'Ñ' => folded.push('N'),
+            'ç' | 'Ç' => folded.push('C'),
+            'ð' | 'Ð' => folded.push('D'),
+            'þ' | 'Þ' => folded.push_str("TH"),
+            _ => folded.push(ch),
+        }
+    }
+    let chars: Vec<char> = folded.chars().collect();
     // A character outside the built-in 5x7 font would render as a blank cell: refuse it by name
     // instead of silently dropping part of the text.
     let mut unsupported: Vec<char> = Vec::new();
@@ -1650,7 +1699,7 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
             })
             .collect();
         return Err(format!(
-            "text3d: unsupported character(s) {} (the built-in font has A-Z, 0-9, space and - . _ : only)",
+            "text3d: unsupported character(s) {} (the built-in 5x7 font covers ASCII letters/digits/punctuation and accented Latin; transliterate other scripts, e.g. CJK, to Latin letters)",
             list.join(" ")
         ));
     }
