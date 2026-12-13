@@ -558,13 +558,6 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
     let contact_eps = 1e-12 * scale;
     let contact_eps2 = contact_eps * contact_eps;
-    let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
-    let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
-    let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
-    // Extending a support must not increase the penetration tolerance of a small insert.
-    let joint_scale = bba.size().len().min(bbb.size().len());
-    let flush_eps = 1e-4 * joint_scale;
-    let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
     // A boundary vertex cannot witness containment when the surfaces meet.
     let touching = d2 < contact_eps2;
     let contained = d2.is_finite()
@@ -576,17 +569,9 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
         (true, false)
     } else if !touching {
         (false, false)
-    } else if !aabb_strictly_overlaps {
-        // AABBs overlap by at most the flush tolerance along at least one axis.
-        (false, true)
     } else {
-        let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
-        let bvh_a = SpatialBvh::build(&tris_a);
-        if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, joint_scale) {
-            (true, false)
-        } else {
-            (false, true)
-        }
+        let penetrates = penetrating_contact(&tris_a, &tris_b, bvh_b, &bba, &bbb);
+        (penetrates, !penetrates)
     };
 
     ClearanceReport {
@@ -662,6 +647,46 @@ fn strict_piercing_witness(edges: &[Vec3; 3], face: &[Vec3; 3], eps: f64, nudge:
         }
     }
     None
+}
+
+// 6V/A is the side of a cube and approaches three times a thin sheet's
+// thickness. Unlike the bounding diagonal it stays small on long strips.
+fn contact_scale(tris: &[FastTri], bounds: &Aabb) -> f64 {
+    let mut volume6 = 0.0;
+    let mut area2 = 0.0;
+    for t in tris {
+        let [a, b, c] = t.v;
+        let n = (b - a).cross(c - a);
+        volume6 += (a - bounds.min).dot(n);
+        area2 += n.len();
+    }
+    let diagonal = bounds.size().len();
+    if volume6 == 0.0 || area2 == 0.0 {
+        return diagonal;
+    }
+    diagonal.min(2.0 * volume6.abs() / area2)
+}
+
+fn penetrating_contact(
+    a: &[FastTri],
+    b: &[FastTri],
+    bvh_b: Option<SpatialBvh>,
+    ba: &Aabb,
+    bb: &Aabb,
+) -> bool {
+    let dx = ba.max.x.min(bb.max.x) - ba.min.x.max(bb.min.x);
+    let dy = ba.max.y.min(bb.max.y) - ba.min.y.max(bb.min.y);
+    let dz = ba.max.z.min(bb.max.z) - ba.min.z.max(bb.min.z);
+    let overlap = dx.min(dy).min(dz);
+    if overlap <= 0.0 {
+        return false;
+    }
+    let scale = contact_scale(a, ba).min(contact_scale(b, bb));
+    if overlap <= 1e-4 * scale {
+        return false;
+    }
+    let bvh_b = bvh_b.unwrap_or_else(|| SpatialBvh::build(b));
+    has_deep_penetration(a, b, &SpatialBvh::build(a), &bvh_b, ba, bb, scale)
 }
 
 fn has_deep_penetration(
@@ -785,20 +810,7 @@ pub fn classify_contact(
         return (ContactKind::Disjoint, min_dist);
     }
 
-    // Disambiguate flush mating contact vs volumetric interpenetration:
-    // Use the same joint scale as clearance(), independent of the near-gap range.
-    let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
-    let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
-    let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
-    let joint_scale = bba.size().len().min(bbb.size().len());
-    let flush_eps = 1e-4 * joint_scale;
-    if ov_x <= flush_eps || ov_y <= flush_eps || ov_z <= flush_eps {
-        return (ContactKind::FlushContact, 0.0);
-    }
-
-    let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
-    let bvh_a = SpatialBvh::build(&tris_a);
-    if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, joint_scale) {
+    if penetrating_contact(&tris_a, &tris_b, bvh_b, &bba, &bbb) {
         (ContactKind::Intersecting, 0.0)
     } else {
         (ContactKind::FlushContact, 0.0)

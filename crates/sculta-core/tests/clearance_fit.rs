@@ -188,6 +188,35 @@ fn a_short_strip_penetrating_by_twenty_microns_is_not_flush() {
 }
 
 #[test]
+fn long_strips_distinguish_small_penetrations_from_flush_contact() {
+    for scale in [0.001, 1.0] {
+        for width in [9.0, 600.0] {
+            for z in [18.03, 18.05] {
+                let mut bed = bar(2400.0 * scale, 900.0 * scale, 36.0 * scale, Vec3::ZERO);
+                let mut strip = bar(
+                    1800.0 * scale,
+                    width * scale,
+                    0.1 * scale,
+                    Vec3::new(0.0, 0.0, z * scale),
+                );
+                let penetrates = z < 18.05;
+                for angle in [0.0, 31.0] {
+                    bed.rotate_deg(angle, angle, 0.0);
+                    strip.rotate_deg(angle, angle, 0.0);
+                    for (a, b) in [(&bed, &strip), (&strip, &bed)] {
+                        let hit = clearance(a, b);
+                        assert_eq!(hit.intersecting, penetrates, "{width} {z} {angle}");
+                        assert_eq!(hit.flush_contact, !penetrates);
+                        let kind = classify_contact(a, b, 0.0, None).0;
+                        assert_eq!(kind == ContactKind::Intersecting, penetrates);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn coincident_boxes_still_intersect() {
     let part = bar(42.0, 36.0, 8.0, Vec3::ZERO);
     assert!(clearance(&part, &part).intersecting);
