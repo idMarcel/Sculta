@@ -371,7 +371,7 @@ fn sandbox_step_load_points_to_a_glb_without_requesting_a_step_upload() {
 
 #[test]
 fn pipe_surfaces_kernel_refusals_by_operation_name() {
-    assert!(pipe_err("p = text3d(\"A\u{e7}\", height=0.5, depth=0.1)").contains("text3d: unsupported character"));
+    assert!(pipe_err("p = text3d(\"A\u{4f60}\", height=0.5, depth=0.1)").contains("text3d: unsupported character"));
     assert!(pipe_err("p = revolve([(0,0),(1,0),(-0.5,1),(0,1)])").contains("negative radius"));
     assert!(pipe_err("p = box(2,2,1) | inset(top, 5)").contains("does not fit"));
     assert!(pipe_err("p = box(2,2,1) | inset(top, 0)").contains("inset: amount"));

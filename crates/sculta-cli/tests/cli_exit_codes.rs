@@ -307,3 +307,19 @@ fn preview_options_and_dash_prefixed_scripts() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn oversized_preview_size_warns_about_clamp() {
+    let dir = std::env::temp_dir().join(format!("sculta-cli-size-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let out = dir.join("big.png");
+    let (code, _, stderr) = run_sculta(
+        &["eval", "--size", "100000", "--render", out.to_str().unwrap(), "-"],
+        "a = box(1, 1, 1)\n",
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stderr.contains("clamped to 2048"), "{stderr}");
+    let png = std::fs::read(&out).unwrap();
+    assert_eq!(&png[16..20], &2048u32.to_be_bytes());
+    std::fs::remove_dir_all(dir).unwrap();
+}

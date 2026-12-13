@@ -2873,9 +2873,12 @@ fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
     // New vertex per extra fan, keyed by the fan's DSU root (lookup only, so order-independent).
     let mut extra: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     let mut split_any = false;
-    for fi in 0..mesh.faces.len() {
-        for k in 0..mesh.faces[fi].verts.len() {
-            let v = mesh.faces[fi].verts[k];
+    // Decide splits first (new vertex indices are reserved, not yet
+    // pushed), then materialise the copies and rewrite face corners.
+    let mut splits: Vec<(usize, usize, usize)> = Vec::new();
+    let mut copies: Vec<usize> = Vec::new();
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        for (k, &v) in face.verts.iter().enumerate() {
             if v >= nv || blocked[v] {
                 continue;
             }
@@ -2884,13 +2887,20 @@ fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
                 first_root[v] = r;
             } else if first_root[v] != r {
                 let nvi = *extra.entry(r).or_insert_with(|| {
-                    mesh.verts.push(mesh.verts[v]);
-                    mesh.verts.len() - 1
+                    copies.push(v);
+                    nv + copies.len() - 1
                 });
-                mesh.faces[fi].verts[k] = nvi;
+                splits.push((fi, k, nvi));
                 split_any = true;
             }
         }
+    }
+    for v in copies {
+        let copy = mesh.verts[v];
+        mesh.verts.push(copy);
+    }
+    for (fi, k, nvi) in splits {
+        mesh.faces[fi].verts[k] = nvi;
     }
     split_any
 }

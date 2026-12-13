@@ -526,7 +526,11 @@ fn run_chain(seed: u64) -> Result<(), String> {
         return Ok(());
     }
     for step in 0..(1 + rng.usize(5)) {
+        let t0 = std::time::Instant::now();
         let r = chain_op(&mut s, &mut rng);
+        if std::env::var_os("SCULTA_FUZZ_TRACE").is_some() {
+            eprintln!("  op step {step} took {:.2}s -> {}", t0.elapsed().as_secs_f64(), if r.is_ok() { "ok" } else { "err" });
+        }
         if let Err(e) = &r {
             if e.lines().count() != 1 || e.trim().is_empty() {
                 return Err(format!("seed {seed} step {step}: error is not one clear line: {e:?}"));
@@ -534,7 +538,12 @@ fn run_chain(seed: u64) -> Result<(), String> {
         }
         trace.push(format!("op{step}:{}", if r.is_ok() { "ok" } else { "err" }));
         let _ = s.remove_part("tool");
-        if let Some(bad) = chain_audit(&s) {
+        let t0 = std::time::Instant::now();
+        let audit = chain_audit(&s);
+        if std::env::var_os("SCULTA_FUZZ_TRACE").is_some() {
+            eprintln!("  audit step {step} took {:.2}s", t0.elapsed().as_secs_f64());
+        }
+        if let Some(bad) = audit {
             return Err(format!("seed {seed} {trace:?}: {bad}"));
         }
         if s.get_part("p").is_err() {
@@ -554,6 +563,14 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
     struct PanicHookGuard(Option<PanicHook>);
     impl Drop for PanicHookGuard {
         fn drop(&mut self) {
+            // Restoring the hook from a panicking thread panics again
+            // ("cannot modify the panic hook from a panicking thread"),
+            // turning a reported hang/failure into a process abort that
+            // masks the real failure. Leave the silenced hook in place
+            // while unwinding; the test process is failing anyway.
+            if std::thread::panicking() {
+                return;
+            }
             if let Some(prev) = self.0.take() {
                 std::panic::set_hook(prev);
             }
@@ -574,13 +591,45 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
             let _ = tx.send((seed, Some(res)));
         }
     });
+    // Time budgets scale with available parallelism: the defaults assume a
+    // >=4-core machine, so a 2-vCPU debug runner (e.g. free Colab) gets 2x
+    // instead of false hang failures, while fast machines keep tight limits.
+    // SCULTA_FUZZ_TIMEOUT overrides the per-chain limit exactly (no scaling).
+    fn cpu_scale(parallelism: usize) -> f64 {
+        (4.0 / parallelism.max(1) as f64).clamp(1.0, 4.0)
+    }
+    // Parallelism alone misses CPU throttling / noisy neighbours (a shared
+    // VM can report 4 cores yet deliver ~1.5), so also calibrate raw speed:
+    // a fixed arithmetic loop that takes ~0.4 s on a fast core. Slower cores
+    // widen the budgets proportionally (capped), fast cores keep them tight.
+    fn speed_scale(calib_secs: f64) -> f64 {
+        (calib_secs / 0.4).clamp(1.0, 4.0)
+    }
+    let calib = {
+        let t0 = Instant::now();
+        let mut x = 0.0f64;
+        for i in 0..50_000_000u64 {
+            x += (i as f64).sqrt() * 1.000_000_1;
+            if x > 1e18 {
+                x *= 0.5;
+            }
+        }
+        std::hint::black_box(x);
+        t0.elapsed().as_secs_f64()
+    };
+    let parallelism = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let scale = (cpu_scale(parallelism) * speed_scale(calib)).clamp(1.0, 6.0);
+    println!("fuzz budgets: parallelism={parallelism} calib={calib:.2}s scale={scale:.2}");
+    let limit: u64 = std::env::var("SCULTA_FUZZ_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| (20.0 * scale).ceil() as u64);
     let mut failures: Vec<String> = Vec::new();
     let mut finished = 0u64;
     let mut current = 0u64;
     let mut slowest = (0.0f64, 0u64);
     let mut started = Instant::now();
     while finished < chains {
-        let limit: u64 = std::env::var("SCULTA_FUZZ_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
         match rx.recv_timeout(Duration::from_secs(limit)) {
             Ok((seed, None)) => {
                 current = seed;
@@ -608,7 +657,7 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
         eprintln!("FUZZ FAILURE: {f}");
     }
     assert!(failures.is_empty(), "{} of {chains} chains failed:\n{}", failures.len(), failures.join("\n"));
-    let max_chain_s = if cfg!(debug_assertions) { 25.0 } else { 10.0 };
+    let max_chain_s = (if cfg!(debug_assertions) { 25.0 } else { 10.0 }) * scale;
     assert!(slowest.0 < max_chain_s, "chain seed {} took {:.1}s (limit {max_chain_s:.0}s)", slowest.1, slowest.0);
 }
 
@@ -839,4 +888,23 @@ fn test_issue_172_assign_material_honors_sides_and_all_selectors() {
     m_all.assign_material(accent, Some("all"));
     let accent_id_all = m_all.materials.iter().position(|m| m.name == "accent").expect("accent mat") as u16;
     assert!(m_all.faces.iter().all(|f| f.mat_id == accent_id_all), "all selector must paint all 6 faces");
+}
+
+#[test]
+fn fuzz_cpu_scale_widens_budgets_only_on_small_machines() {
+    fn cpu_scale(parallelism: usize) -> f64 {
+        (4.0 / parallelism.max(1) as f64).clamp(1.0, 4.0)
+    }
+    assert_eq!(cpu_scale(16), 1.0);
+    assert_eq!(cpu_scale(4), 1.0);
+    assert_eq!(cpu_scale(2), 2.0);
+    assert_eq!(cpu_scale(1), 4.0);
+    assert_eq!(cpu_scale(0), 4.0);
+    fn speed_scale(calib_secs: f64) -> f64 {
+        (calib_secs / 0.4).clamp(1.0, 4.0)
+    }
+    assert_eq!(speed_scale(0.2), 1.0);
+    assert_eq!(speed_scale(0.4), 1.0);
+    assert_eq!(speed_scale(0.8), 2.0);
+    assert_eq!(speed_scale(10.0), 4.0);
 }

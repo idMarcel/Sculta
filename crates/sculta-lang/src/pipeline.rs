@@ -614,6 +614,17 @@ fn warn_if_clamped(
     }
 }
 
+/// Float counterpart of `warn_if_clamped` for parameters like angles and
+/// material factors that were previously clamped silently.
+fn warn_if_clamped_f64(scene: &mut Scene, op: &str, param: &str, requested: f64, lo: f64, hi: f64) {
+    if requested.is_finite() && (requested < lo || requested > hi) {
+        scene.push_warning(format!(
+            "{op}: {param}={requested} clamped to {} (supported range {lo}..={hi})",
+            requested.clamp(lo, hi)
+        ));
+    }
+}
+
 /// Maximum number of positional arguments each function accepts.
 fn max_call_positional(name: &str) -> Option<usize> {
     Some(match name {
@@ -2538,6 +2549,7 @@ impl<'a> Parser<'a> {
                             .map(|v| v.as_num(&ctx))
                             .transpose()?
                             .unwrap_or(sculta_core::mesh::DEFAULT_SMOOTH_ANGLE_DEG);
+                        warn_if_clamped_f64(self.scene, "smooth", "angle", angle, 0.0, 180.0);
                         self.scene.export_settings.smooth_deg = Some(angle.clamp(0.0, 180.0));
                     }
                     // Bare `flat()`: parts are flat-shaded unless they call `smooth()` themselves.
@@ -3922,9 +3934,10 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(true);
+                warn_if_clamped(self.scene, "array", "count", cnt, 1, 256);
                 sculta_core::ops::array_linear_bounded(
                     &mesh,
-                    cnt,
+                    cnt.min(256),
                     step,
                     u,
                     self.scene.max_faces_per_part,
@@ -3960,9 +3973,10 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(true);
+                warn_if_clamped(self.scene, "radial", "count", cnt, 1, 256);
                 sculta_core::ops::array_radial_ex_bounded(
                     &mesh,
-                    cnt,
+                    cnt.min(256),
                     radius,
                     axis,
                     u,
@@ -3983,7 +3997,14 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("target_faces"))
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
-                    .map(|x| x.max(4.0) as usize);
+                    .map(|x| {
+                        if x.is_finite() && x < 4.0 {
+                            self.scene.push_warning(format!(
+                                "decimate: faces={x} clamped to 4 (minimum)"
+                            ));
+                        }
+                        x.max(4.0) as usize
+                    });
                 sculta_core::ops::decimate_mesh(&mesh, ratio, target_faces, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))
             }
@@ -4000,6 +4021,7 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(true);
+                warn_if_clamped_f64(self.scene, "smooth", "angle", angle, 0.0, 180.0);
                 mesh.smooth_angle_deg = Some(angle.clamp(0.0, 180.0));
                 mesh.weighted_normals = weighted;
                 Ok(mesh)
