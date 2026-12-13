@@ -19,9 +19,11 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             arch: x86_64
+            deb_arch: amd64
             extra_rustflags: ""
           - target: aarch64-unknown-linux-musl
             arch: aarch64
+            deb_arch: arm64
             extra_rustflags: "-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes"
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +73,46 @@ jobs:
           print("OK sandbox zip verified")
           PY
 
+      - name: Package and verify the Debian CLI (${{ matrix.deb_arch }})
+        env:
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/static-release/sculta"
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "sculta-cli") | .version')
+          # Debian sorts a prerelease such as 0.4.7~rc.1 before 0.4.7.
+          deb_version=${version/-/\~}
+          deb="sculta_${deb_version}_${DEB_ARCH}.deb"
+          root=$(mktemp -d)
+          install -Dm755 "$bin" "$root/pkg/usr/bin/sculta"
+          install -Dm644 LICENSE "$root/pkg/usr/share/doc/sculta/copyright"
+          mkdir "$root/pkg/DEBIAN"
+          cat > "$root/pkg/DEBIAN/control" <<EOF
+          Package: sculta
+          Version: $deb_version
+          Architecture: $DEB_ARCH
+          Section: graphics
+          Priority: optional
+          Maintainer: Sculta contributors <263823322+wrong-nebula@users.noreply.github.com>
+          Homepage: https://github.com/wrong-nebula/sculta
+          Description: Headless 3D modeling command-line tool
+           Build, inspect, render and export 3D models from Sculta-Pipe scripts.
+          EOF
+          dpkg-deb --root-owner-group -Zxz --build "$root/pkg" "$deb"
+
+          test "$(dpkg-deb -f "$deb" Package)" = sculta
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$DEB_ARCH"
+          test "$(dpkg-deb -f "$deb" Version)" = "$deb_version"
+          dpkg-deb -x "$deb" "$root/check"
+          cli="$root/check/usr/bin/sculta"
+          test -x "$cli"
+          cmp "$cli" "$bin"
+          cmp LICENSE "$root/check/usr/share/doc/sculta/copyright"
+          if [ "$DEB_ARCH" = "$(dpkg --print-architecture)" ]; then
+            test "$("$cli" --version)" = "sculta $version"
+          fi
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -79,6 +121,7 @@ jobs:
             sculta-linux-${{ matrix.arch }}-musl.tar.gz
             sculta-server-linux-${{ matrix.arch }}-musl.tar.gz
             sculta-sandbox-linux-*.zip
+            sculta_*_${{ matrix.deb_arch }}.deb
 
       - name: Attach static binaries to GitHub Release
         if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/server-v')
@@ -88,3 +131,4 @@ jobs:
             sculta-linux-${{ matrix.arch }}-musl.tar.gz
             sculta-server-linux-${{ matrix.arch }}-musl.tar.gz
             sculta-sandbox-linux-*.zip
+            sculta_*_${{ matrix.deb_arch }}.deb

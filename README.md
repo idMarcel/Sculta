@@ -59,6 +59,17 @@ section(flange, 0.0)
 EOF
 ```
 
+### Option 3 — Install the native CLI on Debian or Ubuntu
+
+Run `dpkg --print-architecture` and download the matching `sculta_<version>_amd64.deb` or `sculta_<version>_arm64.deb` from [GitHub Releases](https://github.com/wrong-nebula/sculta/releases). Save it as `sculta.deb` and run these commands in the download directory.
+
+```bash
+sudo apt install ./sculta.deb
+sculta --version
+```
+
+The package installs the standalone CLI at `/usr/bin/sculta`. The MCP and HTTP servers are separate.
+
 <p align="center">
   <img src="assets/readme_quad_views.png" alt="Built-In Pure-Rust 4-View Studio Renders" width="100%" />
 </p>
