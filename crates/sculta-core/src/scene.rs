@@ -122,6 +122,16 @@ pub struct SceneInstance {
     pub group: Option<String>,
 }
 
+/// A named empty node (attach point, spawn point, socket) exported into scene `.glb` files.
+/// Engines import it as a plain transform node (Godot `Node3D`, Unreal socket helper).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneMarker {
+    /// World position in model units (Z-up).
+    pub at: Vec3,
+    /// `rot` Euler angles in degrees (same convention as the `rot` op).
+    pub rot_deg: Vec3,
+}
+
 /// World bounds allow the contact sweep to skip most pairs without copying instance geometry.
 struct ContactMesh<'a> {
     name: &'a str,
@@ -149,6 +159,7 @@ struct SceneSnapshot {
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
+    markers: BTreeMap<String, SceneMarker>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -196,6 +207,7 @@ pub struct Scene {
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
+    markers: BTreeMap<String, SceneMarker>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -223,6 +235,8 @@ pub struct Scene {
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
     pub eval_warnings: Vec<String>,
+    /// Bones, part bindings, poses and clips from `bone(...)`, `bind(...)`, `pose(...)` and `key(...)`.
+    pub rig: crate::rig::Rig,
 }
 
 impl Default for Scene {
@@ -248,6 +262,7 @@ impl Scene {
             part_groups: BTreeMap::new(),
             group_pivots: BTreeMap::new(),
             group_frames: Arc::default(),
+            markers: BTreeMap::new(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
@@ -269,6 +284,7 @@ impl Scene {
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
+            rig: crate::rig::Rig::default(),
         }
     }
 
@@ -962,6 +978,7 @@ impl Scene {
             })
             .collect();
         crate::export_opts::add_glb_provenance_with_decals(&glb, self.unit, &extras, &asset_decals)
+            .and_then(|bytes| self.add_markers_glb(bytes, opts.yup))
             .and_then(|bytes| self.mark_approximate_glb(bytes))
             .map_err(SceneError::OpFailed)
     }
@@ -1171,6 +1188,7 @@ impl Scene {
             part_groups: self.part_groups.clone(),
             group_pivots: self.group_pivots.clone(),
             group_frames: Arc::clone(&self.group_frames),
+            markers: self.markers.clone(),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
             consumed_operands: self.consumed_operands.clone(),
@@ -1188,6 +1206,7 @@ impl Scene {
         self.part_groups = snap.part_groups;
         self.group_pivots = snap.group_pivots;
         self.group_frames = snap.group_frames;
+        self.markers = snap.markers;
         self.instances = snap.instances;
         self.scalars = snap.scalars;
         self.consumed_operands = snap.consumed_operands;
@@ -1609,6 +1628,84 @@ impl Scene {
                 self.part_list_str(),
             ))
         }
+    }
+
+    /// Add or replace a named marker (empty transform node) exported by `--scene` `.glb`.
+    pub fn set_marker(&mut self, name: &str, marker: SceneMarker) -> Result<(), SceneError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(SceneError::OpFailed("marker: name must not be empty".into()));
+        }
+        let finite = [marker.at.x, marker.at.y, marker.at.z, marker.rot_deg.x, marker.rot_deg.y, marker.rot_deg.z]
+            .iter()
+            .all(|v| v.is_finite());
+        if !finite {
+            return Err(SceneError::OpFailed(format!("marker '{name}': at/rot must be finite")));
+        }
+        if self.parts.contains_key(name) {
+            return Err(SceneError::OpFailed(format!(
+                "marker '{name}': a part with that name already exists"
+            )));
+        }
+        self.markers.insert(name.to_string(), marker);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Named markers in name order.
+    pub fn markers(&self) -> &BTreeMap<String, SceneMarker> {
+        &self.markers
+    }
+
+    /// Append marker nodes to a scene `.glb` (positions follow the exporter's unit and Y-up rules).
+    fn add_markers_glb(&self, glb: Vec<u8>, yup: bool) -> Result<Vec<u8>, String> {
+        if self.markers.is_empty() {
+            return Ok(glb);
+        }
+        let mpu = self.unit.meters_per_unit();
+        let conv = |v: [f64; 3]| if yup { [v[0], v[2], -v[1]] } else { v };
+        crate::export_opts::patch_glb_json(&glb, |root| {
+            let mut new_ids = Vec::new();
+            let nodes = root["nodes"].as_array_mut().expect("scene glb has nodes");
+            for (name, m) in &self.markers {
+                let t = conv([m.at.x * mpu, m.at.y * mpu, m.at.z * mpu]);
+                let mut node = serde_json::json!({
+                    "name": name,
+                    "translation": t.map(|c| c as f32),
+                    "extras": {"sculta_marker": true},
+                });
+                if m.rot_deg != Vec3::ZERO {
+                    let r = Vec3::euler_xyz_deg_matrix(m.rot_deg.x, m.rot_deg.y, m.rot_deg.z);
+                    let r = if yup {
+                        // R' = C R C^T with C: (x, y, z) -> (x, z, -y)
+                        let c = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
+                        let mut cr = [[0.0; 3]; 3];
+                        let mut out = [[0.0; 3]; 3];
+                        for i in 0..3 {
+                            for j in 0..3 {
+                                cr[i][j] = (0..3).map(|k| c[i][k] * r[k][j]).sum();
+                            }
+                        }
+                        for i in 0..3 {
+                            for j in 0..3 {
+                                out[i][j] = (0..3).map(|k| cr[i][k] * c[j][k]).sum();
+                            }
+                        }
+                        out
+                    } else {
+                        r
+                    };
+                    if let Some(trs) = Trs::from_mat3_translation(r, Vec3::ZERO) {
+                        node["rotation"] = serde_json::json!(trs.rotation.map(|c| c as f32));
+                    }
+                }
+                new_ids.push(nodes.len());
+                nodes.push(node);
+            }
+            if let Some(list) = root["scenes"][0]["nodes"].as_array_mut() {
+                list.extend(new_ids.into_iter().map(|i| serde_json::json!(i)));
+            }
+        })
     }
 
     /// Attach or replace a named OBB [`crate::mesh::DecalAnchor`] on `part` (or the last modified part
@@ -2325,6 +2422,18 @@ impl Scene {
                     warning.push_str(diag);
                 }
                 warnings.push(warning);
+            }
+            if inv.components > 1 && inv.components <= 4096 {
+                let ext = entry.mesh.aabb().size();
+                let gap = 1e-3 * ext.x.max(ext.y).max(ext.z);
+                let groups = crate::boolean::floating_shell_groups(&entry.mesh, gap);
+                if groups.len() > 1 {
+                    warnings.push(format!(
+                        "part '{name}' has {} groups of shells with gaps between them (largest group: {} shells). Floating pieces are intended for scattered props; otherwise join them.",
+                        groups.len(),
+                        groups[0]
+                    ));
+                }
             }
             let overlap = entry.overlap_check();
             if overlap == OverlapCheck::Overlap {
