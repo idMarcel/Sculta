@@ -38,8 +38,12 @@ Optional crates (excluded from `default-members`): `cargo build --release -p scu
 ## Versioning
 
 `main` carries the next pre-release version (currently `0.4.7-dev`), never the last released
-number: right after cutting `vX.Y.Z`, bump the workspace `version` in `Cargo.toml` and the
-`version` in `package.json` to `X.(Y+1)-dev` in the same commit. That way `--version`, MCP
-`serverInfo`, and the `generator` / `extras.sculta_version` GLB stamps of any build from `main`
-say "not a release", and `main` can never share a version number with what is on npm or in
-GitHub Releases (#456). Cutting a release bumps both files to the exact `X.Y.Z` being tagged.
+number: right after cutting `vX.Y.Z`, bump the `version` in `Cargo.toml`, `package.json` and
+`package-lock.json` (the top-level entry and the root `packages[""]` entry) to `X.(Y+1)-dev`
+in the same commit, then rebuild the bundled WASM with `npm run build:wasm` so the checked-in
+`wasm/sculta.wasm` carries the same number. That way `--version`, MCP `serverInfo`, and the
+`generator` / `extras.sculta_version` GLB stamps of any build from `main` — including the
+bundled WASM used straight from a checkout — say "not a release", and `main` can never share a
+version number with what is on npm or in GitHub Releases (#456). After bumping, verify that
+`node bin/sculta.mjs --version` and the stamps of a `--out file.glb` export agree. Cutting a
+release bumps the same files to the exact `X.Y.Z` being tagged.
