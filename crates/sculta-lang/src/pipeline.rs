@@ -2192,42 +2192,39 @@ impl<'a> Parser<'a> {
         // Math helpers & spatial inspection queries
         match name {
             "sqrt" => {
-                return Ok(Val::Num(check_finite(
-                    get_num(0, "x", None)?.sqrt(),
-                    "sqrt",
-                )?))
+                let x = get_num(0, "x", None)?;
+                if x < 0.0 {
+                    return Err(format!("{ctx}: square root of a negative number ({x})"));
+                }
+                return Ok(Val::Num(check_finite(x.sqrt(), &ctx)?));
             }
-            "sin" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.sin(), "sin")?)),
-            "cos" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.cos(), "cos")?)),
-            "tan" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.tan(), "tan")?)),
-            "asin" => {
-                return Ok(Val::Num(check_finite(
-                    get_num(0, "x", None)?.asin(),
-                    "asin",
-                )?))
-            }
-            "acos" => {
-                return Ok(Val::Num(check_finite(
-                    get_num(0, "x", None)?.acos(),
-                    "acos",
-                )?))
+            "sin" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.sin(), &ctx)?)),
+            "cos" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.cos(), &ctx)?)),
+            "tan" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.tan(), &ctx)?)),
+            "asin" | "acos" => {
+                let x = get_num(0, "x", None)?;
+                if !(-1.0..=1.0).contains(&x) {
+                    return Err(format!("{ctx}: takes a value from -1 to 1 (got {x})"));
+                }
+                let r = if name == "asin" { x.asin() } else { x.acos() };
+                return Ok(Val::Num(check_finite(r, &ctx)?));
             }
             "atan" => {
                 return Ok(Val::Num(check_finite(
                     get_num(0, "x", None)?.atan(),
-                    "atan",
+                    &ctx,
                 )?))
             }
             "atan2" => {
                 let y = get_num(0, "y", None)?;
                 let x = get_num(1, "x", None)?;
-                return Ok(Val::Num(check_finite(y.atan2(x), "atan2")?));
+                return Ok(Val::Num(check_finite(y.atan2(x), &ctx)?));
             }
             "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
             "deg" => {
                 return Ok(Val::Num(check_finite(
                     get_num(0, "x", None)?.to_degrees(),
-                    "deg",
+                    &ctx,
                 )?))
             }
             "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),

@@ -483,3 +483,16 @@ fn boolean_limit_counts_every_tool_in_each_placement() {
     assert!(msg.contains("2 tools x 257 placements") && msg.contains("batches of 256"), "{msg}");
     assert_num_in(&format!("{}\nv = 1", cut(256)), 1.0);
 }
+#[test]
+fn math_function_errors_name_their_line_and_domain() {
+    assert_eq!(
+        err("a = 2\nv = sqrt(-a)"),
+        "line 2: sqrt(): square root of a negative number (-2)"
+    );
+    assert_eq!(err("a = 2\nv = asin(a)"), "line 2: asin(): takes a value from -1 to 1 (got 2)");
+    assert_eq!(err("v = acos(-1.5)"), "line 1: acos(): takes a value from -1 to 1 (got -1.5)");
+    assert_eq!(err("a = 1\nb = 2\nv = deg(1e307)"), "line 3: deg(): non-finite numeric result (inf)");
+    assert_num("sqrt(0)", 0.0);
+    assert_num("asin(1)", std::f64::consts::FRAC_PI_2);
+    assert_num("acos(-1)", std::f64::consts::PI);
+}

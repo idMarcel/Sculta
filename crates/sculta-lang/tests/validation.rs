@@ -684,7 +684,7 @@ fn pipe_rejects_non_finite_numbers_where_they_are_written() {
         ("x = 1e999", "line 1: non-finite number '1e999'"),
         ("p = box(1,1,1) | color(1e999, 0, 0)", "line 1: non-finite number '1e999'"),
         ("p = box(1,1,1) | move(1e999, 0, 0)", "line 1: non-finite number '1e999'"),
-        ("p = box(1,1,1) | color(deg(1e308), 0, 0)", "deg: non-finite"),
+        ("p = box(1,1,1) | color(deg(1e308), 0, 0)", "line 1: deg(): non-finite"),
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
