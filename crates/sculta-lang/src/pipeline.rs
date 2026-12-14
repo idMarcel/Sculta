@@ -379,10 +379,18 @@ impl Val {
             _ => Err(format!("{ctx}: expected list of (a, b) pairs")),
         }
     }
-    fn as_mesh(&self, ctx: &str) -> Result<PolyMesh, String> {
+    fn as_mesh(&self, ctx: &str) -> Result<&PolyMesh, String> {
         match self {
-            Val::Mesh(m) => Ok((**m).clone()),
+            Val::Mesh(m) => Ok(m),
             _ => Err(format!("{ctx}: expected mesh")),
+        }
+    }
+    // A macro parameter or comprehension variable can shadow a part. Only the
+    // exact scene mesh can reuse its cached facts or count as a consumed part.
+    fn part_certificates(&self, scene: &Scene, name: &str) -> Option<(bool, bool)> {
+        match self {
+            Val::Mesh(m) => scene.part_certificates_for_arc(name, m),
+            _ => None,
         }
     }
     fn contains_mesh(&self) -> bool {
@@ -1546,14 +1554,11 @@ impl<'a> Parser<'a> {
         let res = (|| {
             let head_start = self.pos;
             let mut cur = self.parse_add()?;
-            let head_ident = if self.pos == head_start + 1 {
-                if let Tok::Ident(ref id) = self.toks[head_start].0 {
-                    Some(id.clone())
-                } else {
-                    None
+            let head_part = match &self.toks[head_start..self.pos] {
+                [(Tok::Ident(id), _)] if matches!(self.peek(), Tok::Pipe) => {
+                    cur.part_certificates(self.scene, id).map(|certs| (id.clone(), certs))
                 }
-            } else {
-                None
+                _ => None,
             };
             let mut used_bool_op = false;
             let mut used_refine_op = false;
@@ -1597,9 +1602,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let in_certs = if first_pipe {
-                    head_ident
-                        .as_deref()
-                        .and_then(|id| self.scene.part_certificates_for_arc(id, &base))
+                    head_part.as_ref().map(|(_, certs)| *certs)
                 } else {
                     pipe_certs
                 };
@@ -1609,13 +1612,11 @@ impl<'a> Parser<'a> {
                 pipe_certs = next_certs;
                 cur = Val::Mesh(Arc::new(next_mesh));
             }
-            if let Some(id) = head_ident {
-                if self.scene.get_part(&id).is_ok() {
-                    if used_bool_op {
-                        self.consumed_reads.push(id);
-                    } else if used_refine_op {
-                        self.refined_reads.push(id);
-                    }
+            if let Some((id, _)) = head_part {
+                if used_bool_op {
+                    self.consumed_reads.push(id);
+                } else if used_refine_op {
+                    self.refined_reads.push(id);
                 }
             }
             Ok((cur, pipe_certs))
@@ -1763,8 +1764,8 @@ impl<'a> Parser<'a> {
                     }
                     let (pos_args, kw_args, arg_names) = args_res?;
                     if is_inplace_refinement_op(&id) {
-                        if let Some(Some(src_name)) = arg_names.pos.first() {
-                            if self.scene.get_part(src_name).is_ok() {
+                        if let (Some(src), Some(Some(src_name))) = (pos_args.first(), arg_names.pos.first()) {
+                            if src.part_certificates(self.scene, src_name).is_some() {
                                 self.refined_reads.push(src_name.clone());
                             }
                         }
@@ -1777,7 +1778,7 @@ impl<'a> Parser<'a> {
                     "pi" | "PI" => Ok(Val::Num(PI)),
                     _ => {
                         if let Some(v) = self.vars.get(&id) {
-                            if self.bool_read_depth > 0 && self.scene.get_part(&id).is_ok() {
+                            if self.bool_read_depth > 0 && v.part_certificates(self.scene, &id).is_some() {
                                 self.consumed_reads.push(id.clone());
                             }
                             Ok(v.clone())
@@ -2389,7 +2390,7 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err(format!("{ctx}: missing part b"));
                 };
-                let rep = sculta_core::spatial::clearance(&ma, &mb);
+                let rep = sculta_core::spatial::clearance(ma, mb);
                 self.scene.push_note(rep.summary(a_name, b_name));
                 return Ok(Val::Num(rep.min_distance));
             }
@@ -2421,7 +2422,7 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: missing part"));
                 };
                 let z = get_num(1, "z", Some(0.0))?;
-                let rep = sculta_core::spatial::section_z(&m, z);
+                let rep = sculta_core::spatial::section_z(m, z);
                 self.scene.push_note(rep.summary(part_name));
                 return Ok(Val::Num(rep.area));
             }
@@ -2435,16 +2436,17 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err(format!("{ctx}: missing part"));
                 };
-                if let Some(name) = part_name {
-                    if let Ok((_, rep)) = self.scene.features(Some(name)) {
-                        let count = (rep.planes.len() + rep.cylinders.len()) as f64;
-                        let summary = rep.summary(name, self.scene.unit);
-                        self.scene.push_note(summary);
-                        return Ok(Val::Num(count));
-                    }
-                }
                 let m = val.as_mesh(&ctx)?;
-                let rep = sculta_core::features::extract_features(&m);
+                let cached = part_name
+                    .filter(|name| val.part_certificates(self.scene, name).is_some())
+                    .and_then(|name| self.scene.features(Some(name)).ok());
+                let local;
+                let rep = if let Some((_, rep)) = cached {
+                    rep
+                } else {
+                    local = sculta_core::features::extract_features(m);
+                    &local
+                };
                 let count = (rep.planes.len() + rep.cylinders.len()) as f64;
                 self.scene
                     .push_note(rep.summary(part_name.unwrap_or("part"), self.scene.unit));
@@ -2597,7 +2599,8 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("proto"))
                     .or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing prototype mesh"))?
-                    .as_mesh(&ctx)?;
+                    .as_mesh(&ctx)?
+                    .clone();
                 let at_val = kw
                     .get("at")
                     .or_else(|| kw.get("pos"))
@@ -3287,7 +3290,7 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))
             }
             Val::Mesh(m) => Ok(m),
-            other => other.as_mesh(ctx).map(Arc::new),
+            _ => Err(format!("{ctx}: expected mesh")),
         }
     }
 
@@ -3360,7 +3363,7 @@ impl<'a> Parser<'a> {
         // intersect keeps what lies inside any of them.
         let mut others: Vec<PolyMesh> = match operand {
             Val::List(items) => mesh_list(items.clone(), &ctx)?,
-            v => vec![v.as_mesh(&ctx)?],
+            v => vec![v.as_mesh(&ctx)?.clone()],
         };
         if kind == BoolOp::Intersect && others.len() > 1 {
             let first = others.remove(0);
@@ -3732,7 +3735,7 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(0.0);
-                sculta_core::spatial::place_on_mesh(&mut mesh, &base, gap);
+                sculta_core::spatial::place_on_mesh(&mut mesh, base, gap);
                 Ok(mesh)
             }
             "mat" | "material" => {

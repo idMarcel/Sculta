@@ -121,6 +121,62 @@ fn at_count_over_the_cap_points_to_inst_which_places_the_same_copies() {
 }
 
 #[test]
+fn shadowed_features_use_the_argument_mesh() {
+    let (scene, _) = eval_strict(
+        "part = box(2,3,4)\n\
+         b = cyl(2,4)\n\
+         def count(part) = features(part)\n\
+         n = sum([facts(p=part) for part in [b]])\n\
+         out = box(count(b), n, features(b))",
+    );
+    assert_eq!(scene.get_invariants("out").unwrap().size, [3.0; 3]);
+    assert_eq!(scene.get_invariants("part").unwrap().size, [2.0, 3.0, 4.0]);
+}
+
+#[test]
+fn shadowed_feature_argument_still_requires_a_mesh() {
+    let (mut scene, _) = eval_strict("part = box(1,1,1)");
+    let err = eval_script(
+        &mut scene,
+        Dialect::Pipe,
+        "def count(part) = features(part=part)\nn = count(7)",
+    )
+    .unwrap_err();
+    assert!(err.contains("expected mesh"), "{err}");
+}
+
+#[test]
+fn shadowed_operands_keep_unrelated_intersections_visible() {
+    for op in [
+        "panel | cut(cyl(0.2,4)) | move(5,0,0)",
+        "box(3,3,1) | cut(panel) | move(5,0,0)",
+        "flat(panel)",
+        "panel | flat()",
+    ] {
+        let (scene, _) = eval_strict(&format!(
+            "panel = box(2,2,2)\n\
+             pin = box(2,2,2,at=(1,0,0))\n\
+             def build(panel) = {op}\n\
+             body = build(box(2,2,2))"
+        ));
+        let report = scene.lint(Default::default());
+        assert!(
+            report.findings.iter().any(|f| f.code == "PART_INTERSECTION" && f.part == "panel<->pin"),
+            "{op}: {:?}",
+            report.findings
+        );
+    }
+
+    // A parameter can also refer to the actual part of the same name.
+    let (scene, _) = eval_strict(
+        "panel = box(2,2,2)\n\
+         def bore(panel) = panel | cut(cyl(0.2,4))\n\
+         body = bore(panel)",
+    );
+    assert!(scene.is_consumed_operand("panel"));
+}
+
+#[test]
 fn test_parametric_def_macros() {
     let (s, _) = eval_strict(
         r#"
