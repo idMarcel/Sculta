@@ -93,6 +93,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `pipe(ro, ri, h)` | Hollow cylindrical tube (`segs=32`, 3..128) |
 | `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0)` | Involute spur gear (tooth 0 on `+X`, center distance `m*(z1+z2)/2`, gear 2 rotated `180/z2` degrees for even `z2` or zero for odd `z2`). Rotate `cyl(bore, h)` with the 32-sided bore for a flush fit, or allow clearance. |
 | `extrude2d([(x,y), ...], z0, z1, holes=)` | Extrude closed 2D polygon with optional inner holes |
+| `offset2d([(x,y), ...], d, segs=8, join="round"\|"miter")` | Offset a closed 2D outline (`d > 0` grows it, `d < 0` shrinks it); feed the result to `extrude2d` / `revolve` / `loft` |
 | `revolve([(r,z), ...], segs=32)` | Lathe profile around Z. Open profiles close to `r=0`. For a ring, repeat the first point at the end. `segs` 3..128, so `segs=5` is five-sided. |
 | `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..128; warns if clamped) |
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
@@ -104,6 +105,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 
 ### Operations & Selectors
 - **Booleans:** `add(b, at=)`, `cut(b, at=)`, `intersect(b)` — `at=[...]` runs fast batch CSG.
+- **Convex hull:** `hull(a, b, ...)` / `hull([...])` / `part | hull()` — convex hull of every operand's vertices (capsules, slots, rounded blends); rejects collinear or coplanar input with a named error.
 - **Features:**
   - `bevel(edges, w, segs=1)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (never guess integer edge indices).
   - `shell(t, open_top=true)` — hollow solid with wall thickness `t`.

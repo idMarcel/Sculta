@@ -639,6 +639,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "arc_tube" => 7,
         "tube" => 3,
         "extrude2d" => 3,
+        "offset2d" => 3,
         "pipe" | "hollow_cyl" => 5,
         "loft" => 3,
         "sheet" => 3,
@@ -675,6 +676,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "pattern_linear" | "array" | "pattern_radial" | "radial" => 3,
         "decimate" | "lod" | "remesh" | "group" => 1,
         "flat" => 0,
+        "hull" => 0,
         "pivot" => 1,
         "smooth" | "unwrap" | "uv" => 2,
         "tangents" => 3,
@@ -743,6 +745,8 @@ const CALL_NAMES: &[&str] = &[
     "arc_tube",
     "tube",
     "extrude2d",
+    "hull",
+    "offset2d",
     "pipe",
     "hollow_cyl",
     "loft",
@@ -811,6 +815,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "bevel",
     "shell",
     "extrude",
+    "hull",
     "inset",
     "subsurf",
     "subdiv",
@@ -960,6 +965,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
+        "hull" => &["rot", "rotate", "at", "center", "z0"],
+        "offset2d" => &["points", "pts", "d", "dist", "distance", "segs", "segments", "join"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "rot", "rotate", "at", "center", "z0"],
         "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
@@ -1031,6 +1038,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         ],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
+        "hull" => &[],
         "group" => &["path", "name", "pivot"],
         _ => return None,
     })
@@ -2962,6 +2970,91 @@ impl<'a> Parser<'a> {
                         .map_err(|e| format!("{ctx}: {e}"))?
                 }
             }
+            "hull" => {
+                let mut points: Vec<Vec3> = Vec::new();
+                let add_operand = |v: &Val, points: &mut Vec<Vec3>| -> Result<(), String> {
+                    match v {
+                        Val::Mesh(m) => points.extend_from_slice(&m.verts),
+                        Val::List(items) => {
+                            if items.is_empty() {
+                                return Err(format!("{ctx}: hull list must not be empty"));
+                            }
+                            let all_mesh = items.iter().all(|it| matches!(it, Val::Mesh(_)));
+                            let all_points =
+                                items.iter().all(|it| matches!(it, Val::List(p) if p.len() == 3));
+                            if all_mesh {
+                                for it in items {
+                                    if let Val::Mesh(m) = it {
+                                        points.extend_from_slice(&m.verts);
+                                    }
+                                }
+                            } else if all_points {
+                                for it in items {
+                                    points.push(it.as_vec3(&ctx)?);
+                                }
+                            } else if items.len() == 3
+                                && items.iter().all(|it| matches!(it, Val::Num(_)))
+                            {
+                                points.push(v.as_vec3(&ctx)?);
+                            } else {
+                                return Err(format!(
+                                    "{ctx}: hull list must be all meshes or all (x, y, z) points"
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{ctx}: hull expects a mesh, a (x, y, z) point, or a list of them"
+                            ))
+                        }
+                    }
+                    Ok(())
+                };
+                for v in &pos {
+                    add_operand(v, &mut points)?;
+                }
+                if points.is_empty() {
+                    return Err(format!("{ctx}: hull needs at least one part or point"));
+                }
+                sculta_core::hull::convex_hull(&points, op_id).map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "offset2d" => {
+                let pts = kw
+                    .get("points")
+                    .or_else(|| kw.get("pts"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing points"))?
+                    .as_vec2_list(&ctx)?;
+                let dist = kw
+                    .get("d")
+                    .or_else(|| kw.get("dist"))
+                    .or_else(|| kw.get("distance"))
+                    .or_else(|| pos.get(1))
+                    .ok_or(format!("{ctx}: missing distance"))?
+                    .as_num(&ctx)?;
+                let segs = whole_count(
+                    kw.get("segs")
+                        .or_else(|| kw.get("segments"))
+                        .or_else(|| pos.get(2))
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?
+                        .unwrap_or(8.0),
+                    &ctx,
+                )?;
+                let join = kw
+                    .get("join")
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or("round");
+                let outline = sculta_core::curves::offset_outline_2d(&pts, dist, segs, join)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::List(
+                    outline
+                        .into_iter()
+                        .map(|(x, y)| Val::List(vec![Val::Num(x), Val::Num(y)]))
+                        .collect(),
+                ));
+            }
             "pipe" | "hollow_cyl" => {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
                 let r_in = get_num_any(1, &["r_in", "ri", "inner"], None)?;
@@ -4019,6 +4112,8 @@ impl<'a> Parser<'a> {
                 mesh.weighted_normals = weighted;
                 Ok(mesh)
             }
+            "hull" => sculta_core::hull::convex_hull_meshes(&[&mesh], op_id)
+                .map_err(|e| format!("{ctx}: {e}")),
             "flat" => {
                 mesh.smooth_angle_deg = None;
                 mesh.weighted_normals = false;

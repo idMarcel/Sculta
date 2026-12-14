@@ -591,3 +591,285 @@ pub fn make_sweep_advanced(
     m.ensure_outward_winding();
     Ok(m)
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OffsetJoin {
+    Round,
+    Miter,
+}
+
+fn unit_2d(v: (f64, f64)) -> (f64, f64) {
+    let l = v.0.hypot(v.1);
+    if l > 1e-15 {
+        (v.0 / l, v.1 / l)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Intersection of the line through `p0` along `d0` with the line through `p1` along `d1`.
+fn line_intersection_2d(
+    p0: (f64, f64),
+    d0: (f64, f64),
+    p1: (f64, f64),
+    d1: (f64, f64),
+) -> Option<(f64, f64)> {
+    let det = d0.0 * d1.1 - d0.1 * d1.0;
+    if det.abs() <= 1e-12 {
+        return None;
+    }
+    let t = ((p1.0 - p0.0) * d1.1 - (p1.1 - p0.1) * d1.0) / det;
+    Some((p0.0 + t * d0.0, p0.1 + t * d0.1))
+}
+
+fn poly_self_intersects_2d(poly: &[(f64, f64)]) -> bool {
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            if segs_properly_intersect(a, b, poly[j], poly[(j + 1) % n]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn pt_in_or_on_poly_2d(p: (f64, f64), poly: &[(f64, f64)], eps: f64) -> bool {
+    if pt_in_poly_2d(p, poly) {
+        return true;
+    }
+    let n = poly.len();
+    (0..n).any(|i| {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let ab = (b.0 - a.0, b.1 - a.1);
+        let l2 = ab.0 * ab.0 + ab.1 * ab.1;
+        if l2 <= f64::MIN_POSITIVE {
+            (p.0 - a.0).hypot(p.1 - a.1) <= eps
+        } else {
+            let t = (((p.0 - a.0) * ab.0 + (p.1 - a.1) * ab.1) / l2).clamp(0.0, 1.0);
+            (p.0 - (a.0 + ab.0 * t)).hypot(p.1 - (a.1 + ab.1 * t)) <= eps
+        }
+    })
+}
+
+/// Drop repeated points, spikes and self-reversals left by an offset, until nothing changes.
+fn clean_offset_loop(pts: Vec<(f64, f64)>, eps: f64) -> Vec<(f64, f64)> {
+    let mut cur = pts;
+    loop {
+        let mut next: Vec<(f64, f64)> = Vec::with_capacity(cur.len());
+        for &p in &cur {
+            if next
+                .last()
+                .is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > eps)
+            {
+                next.push(p);
+            }
+        }
+        while next.len() > 1
+            && (next[0].0 - next[next.len() - 1].0).hypot(next[0].1 - next[next.len() - 1].1)
+                <= eps
+        {
+            next.pop();
+        }
+        if next.len() < 3 {
+            return next;
+        }
+        let n = next.len();
+        let mut out: Vec<(f64, f64)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = next[(i + n - 1) % n];
+            let b = next[i];
+            let c = next[(i + 1) % n];
+            let e0 = (b.0 - a.0, b.1 - a.1);
+            let e1 = (c.0 - b.0, c.1 - b.1);
+            let l0 = e0.0.hypot(e0.1);
+            let l1 = e1.0.hypot(e1.1);
+            if l0 <= eps || l1 <= eps {
+                continue;
+            }
+            let dot = e0.0 * e1.0 + e0.1 * e1.1;
+            let cr = e0.0 * e1.1 - e0.1 * e1.0;
+            if dot < 0.0 && cr.abs() <= 1e-6 * l0 * l1 {
+                continue; // the outline reverses on itself here
+            }
+            out.push(b);
+        }
+        if out.len() >= cur.len() {
+            return out;
+        }
+        cur = out;
+    }
+}
+
+/// Offset a closed 2D outline by `dist`: positive grows the enclosed region, negative shrinks it.
+///
+/// Corners are joined with an arc (`join="round"`, `segs` segments per quarter turn) or a sharp
+/// intersection (`join="miter"`, falling back to a bevel past 10x the offset distance). The result
+/// keeps the input's winding order. Fails with an `offset2d:` error when the outline is degenerate,
+/// self-intersecting, collapses, or the offset would leave or self-intersect itself, so a broken
+/// outline is never returned.
+pub fn offset_outline_2d(
+    pts: &[(f64, f64)],
+    dist: f64,
+    segs: usize,
+    join: &str,
+) -> Result<Vec<(f64, f64)>, String> {
+    const NAME: &str = "offset2d";
+    if !dist.is_finite() {
+        return Err(format!("{NAME}: distance must be finite"));
+    }
+    if pts.len() < 3 {
+        return Err(format!("{NAME}: needs at least 3 points, got {}", pts.len()));
+    }
+    if pts.len() > 100_000 {
+        return Err(format!(
+            "{NAME}: {} points exceeds the limit (100000)",
+            pts.len()
+        ));
+    }
+    if pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+        return Err(format!("{NAME}: points must be finite"));
+    }
+    let join = match join.to_ascii_lowercase().as_str() {
+        "round" => OffsetJoin::Round,
+        "miter" => OffsetJoin::Miter,
+        other => {
+            return Err(format!(
+                "{NAME}: unknown join '{other}' (expected \"round\" or \"miter\")"
+            ))
+        }
+    };
+    let segs = segs.clamp(3, 128);
+
+    let mut poly: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if poly
+            .last()
+            .is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > 1e-12)
+        {
+            poly.push(p);
+        }
+    }
+    while poly.len() > 1
+        && (poly[0].0 - poly[poly.len() - 1].0).hypot(poly[0].1 - poly[poly.len() - 1].1) <= 1e-12
+    {
+        poly.pop();
+    }
+    if poly.len() < 3 {
+        return Err(format!("{NAME}: needs at least 3 distinct points"));
+    }
+    let mut lo = (f64::INFINITY, f64::INFINITY);
+    let mut hi = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in &poly {
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+    }
+    let scale = ((hi.0 - lo.0).powi(2) + (hi.1 - lo.1).powi(2))
+        .sqrt()
+        .max(1e-12);
+    let eps = scale * 1e-9;
+    let area = poly_area_2d(&poly);
+    if area.abs() <= eps * eps {
+        return Err(format!("{NAME}: outline has zero area"));
+    }
+    if poly_self_intersects_2d(&poly) {
+        return Err(format!("{NAME}: input outline self-intersects"));
+    }
+    let ccw = area > 0.0;
+    if !ccw {
+        poly.reverse();
+    }
+    if dist.abs() <= eps {
+        if !ccw {
+            poly.reverse();
+        }
+        return Ok(poly);
+    }
+
+    let n = poly.len();
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(n + segs);
+    for i in 0..n {
+        let prev = poly[(i + n - 1) % n];
+        let cur = poly[i];
+        let next = poly[(i + 1) % n];
+        let d0 = unit_2d((cur.0 - prev.0, cur.1 - prev.1));
+        let d1 = unit_2d((next.0 - cur.0, next.1 - cur.1));
+        let n0 = (d0.1, -d0.0); // outward normal of a CCW loop
+        let n1 = (d1.1, -d1.0);
+        let p0 = (cur.0 + n0.0 * dist, cur.1 + n0.1 * dist);
+        let p1 = (cur.0 + n1.0 * dist, cur.1 + n1.1 * dist);
+        let theta = (d0.0 * d1.1 - d0.1 * d1.0).atan2(d0.0 * d1.0 + d0.1 * d1.1);
+        if theta.abs() <= 1e-12 {
+            out.push(p1);
+            continue;
+        }
+        let outside = theta * dist > 0.0;
+        if outside && join == OffsetJoin::Round {
+            let steps = ((theta.abs() / (0.5 * std::f64::consts::PI) * segs as f64).ceil()
+                as usize)
+                .max(1);
+            let a0 = (p0.1 - cur.1).atan2(p0.0 - cur.0);
+            for k in 0..=steps {
+                let a = a0 + theta * (k as f64) / (steps as f64);
+                out.push((
+                    cur.0 + dist.abs() * a.cos(),
+                    cur.1 + dist.abs() * a.sin(),
+                ));
+            }
+        } else if outside {
+            match line_intersection_2d(p0, d0, p1, d1) {
+                Some(q) if (q.0 - cur.0).hypot(q.1 - cur.1) <= 10.0 * dist.abs() => out.push(q),
+                _ => {
+                    out.push(p0);
+                    out.push(p1);
+                }
+            }
+        } else {
+            match line_intersection_2d(p0, d0, p1, d1) {
+                Some(q) => out.push(q),
+                None => out.push(p1),
+            }
+        }
+    }
+
+    let mut res = clean_offset_loop(out, eps);
+    if res.len() < 3 {
+        return Err(format!("{NAME}: distance {dist} collapses the outline"));
+    }
+    let out_area = poly_area_2d(&res);
+    if out_area <= eps * eps {
+        return Err(format!("{NAME}: distance {dist} collapses the outline"));
+    }
+    if poly_self_intersects_2d(&res) {
+        return Err(format!(
+            "{NAME}: offset outline self-intersects (distance {dist} is too large for this outline)"
+        ));
+    }
+    if dist > 0.0 {
+        for &p in &poly {
+            if !pt_in_or_on_poly_2d(p, &res, eps) {
+                return Err(format!(
+                    "{NAME}: offset outline does not contain the input (distance {dist})"
+                ));
+            }
+        }
+    } else {
+        for &p in &res {
+            if !pt_in_or_on_poly_2d(p, &poly, eps) {
+                return Err(format!(
+                    "{NAME}: offset outline leaves the input (distance {dist} is too large)"
+                ));
+            }
+        }
+    }
+    if !ccw {
+        res.reverse();
+    }
+    Ok(res)
+}
