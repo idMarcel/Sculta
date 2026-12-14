@@ -95,21 +95,23 @@ Before editing any config file, show the exact snippet to the person and wait fo
     "mcpServers": {
       "sculta": {
         "command": "npx",
-        "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
+        "args": ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "<project dir>"]
       }
     }
   }
   ```
 - **Claude Code CLI** (ask before running):
   ```sh
-  claude mcp add sculta -- npx -y -p sculta-3d sculta-mcp
+  claude mcp add sculta -- npx -y -p sculta-3d sculta-mcp --root <project dir>
   ```
 - **Codex (`~/.codex/config.toml`)** (ask before editing):
   ```toml
   [mcp_servers.sculta]
   command = "npx"
-  args = ["-y", "-p", "sculta-3d", "sculta-mcp"]
+  args = ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "<project dir>"]
   ```
+
+In every snippet `<project dir>` is the folder the agent may read and write; `--root` is repeatable and confines `eval`/`export` outputs and `load()`/`import()` to it (see the File-access roots section of [apis.md](reference/apis.md)). Without it the servers stay unrestricted.
 
 **Check:** Probe the MCP stdio server directly without touching the person's IDE (replace `npx -y -p sculta-3d sculta-mcp` with the native `sculta-mcp` path for Path B):
 

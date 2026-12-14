@@ -20,7 +20,7 @@ Connect `sculta-mcp` (native binary) or `npx -y -p sculta-3d sculta-mcp` (zero-i
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "<project dir>"]
     }
   }
 }
