@@ -32,7 +32,7 @@ pub fn extrude_faces(
     sorted_selected.sort_unstable();
     sorted_selected.dedup();
     if sorted_selected.is_empty() {
-        return Err("extrude: face selector matched 0 faces".into());
+        return Err("extrude: no faces were selected for extrusion. Please ensure that the face selector matches valid faces.".into());
     }
     let selected: HashSet<usize> = sorted_selected.iter().copied().collect();
     let avg_normal = if let Some(d) = dir {
