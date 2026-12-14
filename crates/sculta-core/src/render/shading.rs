@@ -37,21 +37,49 @@ impl StudioLights {
     }
 }
 
+#[inline]
+fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
 /// Fast sRGB `[0, 1]` -> linear RGB `[0, 1]` conversion (cubic polynomial, <0.001 max error).
 #[inline]
 pub(super) fn srgb_to_linear(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
+    let x = finite_clamp(c, 0.0, 1.0, 0.0);
     x * (x * (x * 0.305_306_01 + 0.682_171_1) + 0.012_522_878)
 }
 
 /// Fast linear RGB `[0, 1]` -> sRGB `[0, 1]` conversion (3-sqrt polynomial, <0.5/255 error).
 #[inline]
 pub(super) fn linear_to_srgb(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
+    let x = if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else if c.is_infinite() && c.is_sign_positive() {
+        1.0
+    } else {
+        0.0
+    };
     let s1 = x.sqrt();
     let s2 = s1.sqrt();
     let s3 = s2.sqrt();
     (0.662_002_7 * s1 + 0.684_122_1 * s2 - 0.323_583_6 * s3 - 0.022_541_147 * x).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn emissive_channel_to_linear(e: f32) -> f32 {
+    if e.is_nan() || e <= 0.0 {
+        0.0
+    } else if e.is_infinite() {
+        1e6
+    } else if e <= 1.0 {
+        srgb_to_linear(e)
+    } else {
+        e.min(1e6)
+    }
 }
 
 #[inline]
@@ -64,10 +92,23 @@ fn srgb3_to_linear(c: [f32; 3]) -> [f32; 3] {
 }
 
 /// ACES-filmic shoulder tone map operating in linear RGB.
+/// Guards against `NaN` and `v * v` overflow to `inf / inf = NaN` for extreme HDR intensities.
 #[inline]
 fn tonemap_aces(x: f32) -> f32 {
-    let v = x.max(0.0);
-    ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
+    if !x.is_finite() {
+        return if x.is_infinite() && x.is_sign_positive() {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1e6 {
+        return 1.0;
+    }
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -259,8 +300,8 @@ pub(super) fn shade_pbr_linear(
     shadow: f32,
 ) -> [f32; 3] {
     let albedo = srgb3_to_linear(base_srgb);
-    let m = metallic.clamp(0.0, 1.0);
-    let r = roughness.clamp(0.04, 1.0);
+    let m = finite_clamp(metallic, 0.0, 1.0, 0.0);
+    let r = finite_clamp(roughness, 0.04, 1.0, 0.55);
     let alpha = r * r;
     let a2 = alpha * alpha;
     let k_smith = ((r + 1.0) * (r + 1.0)) * 0.125;
@@ -299,11 +340,11 @@ pub(super) fn shade_pbr_linear(
     let one_minus_m = 1.0 - m;
 
     // Subtle ambient occlusion from key shadow so shadowed cavities feel grounded.
-    let ibl_shadow = 0.72 + 0.28 * shadow;
+    let ibl_shadow = 0.72 + 0.28 * finite_clamp(shadow, 0.0, 1.0, 1.0);
     let em = [
-        srgb_to_linear(emissive_srgb[0].min(1.0)) * emissive_srgb[0].max(1.0),
-        srgb_to_linear(emissive_srgb[1].min(1.0)) * emissive_srgb[1].max(1.0),
-        srgb_to_linear(emissive_srgb[2].min(1.0)) * emissive_srgb[2].max(1.0),
+        emissive_channel_to_linear(emissive_srgb[0]),
+        emissive_channel_to_linear(emissive_srgb[1]),
+        emissive_channel_to_linear(emissive_srgb[2]),
     ];
 
     [
@@ -379,9 +420,10 @@ pub(super) fn shade_transmissive_srgb255(
     lights: &StudioLights,
     shadow: f32,
 ) -> ([f32; 3], f32) {
-    let ior = ior.clamp(1.0, 3.0);
-    let trans = transmission.clamp(0.0, 1.0);
-    let r = roughness.clamp(0.04, 1.0);
+    let ior = finite_clamp(ior, 1.0, 3.0, 1.5);
+    let trans = finite_clamp(transmission, 0.0, 1.0, 0.0);
+    let r = finite_clamp(roughness, 0.04, 1.0, 0.55);
+    let m = finite_clamp(metallic, 0.0, 1.0, 0.0);
     let alpha = r * r;
     let a2 = alpha * alpha;
     let k_smith = ((r + 1.0) * (r + 1.0)) * 0.125;
@@ -412,16 +454,16 @@ pub(super) fn shade_transmissive_srgb255(
     ];
 
     let surf_tm = if trans < 0.999 {
-        let s = shade_pbr_linear(base_srgb, [0.0; 3], metallic, r, n, v, lights, shadow);
+        let s = shade_pbr_linear(base_srgb, [0.0; 3], m, r, n, v, lights, shadow);
         [tonemap_aces(s[0]), tonemap_aces(s[1]), tonemap_aces(s[2])]
     } else {
         [0.0; 3]
     };
 
     let em_tm = [
-        tonemap_aces(srgb_to_linear(emissive_srgb[0].min(1.0)) * emissive_srgb[0].max(1.0)),
-        tonemap_aces(srgb_to_linear(emissive_srgb[1].min(1.0)) * emissive_srgb[1].max(1.0)),
-        tonemap_aces(srgb_to_linear(emissive_srgb[2].min(1.0)) * emissive_srgb[2].max(1.0)),
+        tonemap_aces(emissive_channel_to_linear(emissive_srgb[0])),
+        tonemap_aces(emissive_channel_to_linear(emissive_srgb[1])),
+        tonemap_aces(emissive_channel_to_linear(emissive_srgb[2])),
     ];
 
     let w_trans = trans * (1.0 - fresnel);

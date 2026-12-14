@@ -5,11 +5,16 @@
 //! RGBA (6) non-interlaced PNGs, with strict anti-decompression-bomb dimension and byte caps.
 
 use crate::mesh::Texture;
+use std::sync::Arc;
 
 /// Maximum accepted image width or height in pixels.
 pub const MAX_PNG_DIM: u32 = 4096;
-/// Maximum accepted decoded RGBA output or inflated scanline byte size (32 MiB).
+/// Maximum accepted decoded RGBA output or inflated scanline byte size per image (32 MiB).
 pub const MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum total decoded RGBA texture memory allowed across a single Studio render (32 MiB).
+pub const MAX_SCENE_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of chunks accepted in a single PNG stream (prevents empty-chunk floods).
+const MAX_PNG_CHUNKS: usize = 65_536;
 
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
@@ -41,46 +46,44 @@ impl WrapMode {
 }
 
 /// Decoded texture ready for fast bilinear/nearest sampling during `Studio` rasterization.
-#[derive(Debug, Clone)]
+/// Shares decoded RGBA pixel buffers via `Arc<DecodedImage>` across materials and samplers.
+#[derive(Debug)]
 pub(super) struct DecodedTexture {
-    pub width: usize,
-    pub height: usize,
-    pub rgba: Vec<u8>,
+    pub image: Arc<DecodedImage>,
     pub wrap_s: WrapMode,
     pub wrap_t: WrapMode,
     pub nearest: bool,
 }
 
 impl DecodedTexture {
-    /// Decode a glTF [`Texture`] if it is a valid PNG within safety limits.
-    pub(super) fn from_mesh_texture(tex: &Texture) -> Result<Self, String> {
-        if tex.mime != "image/png" && !tex.data.starts_with(&PNG_SIG) {
-            return Err(format!("unsupported texture mime '{}'", tex.mime));
-        }
-        let img = decode_png(&tex.data)?;
-        let mag = tex.sampler[0];
-        let min = tex.sampler[1];
+    /// Wrap an already-decoded shared image with a material's glTF sampler settings.
+    pub(super) fn from_decoded_image(image: Arc<DecodedImage>, sampler: [u16; 4]) -> Self {
+        let mag = sampler[0];
+        let min = sampler[1];
         let nearest = mag == 9728 || (mag == 0 && matches!(min, 9728 | 9984 | 9986));
-        Ok(Self {
-            width: img.width,
-            height: img.height,
-            rgba: img.rgba,
-            wrap_s: WrapMode::from_gltf(tex.sampler[2]),
-            wrap_t: WrapMode::from_gltf(tex.sampler[3]),
+        Self {
+            image,
+            wrap_s: WrapMode::from_gltf(sampler[2]),
+            wrap_t: WrapMode::from_gltf(sampler[3]),
             nearest,
-        })
+        }
+    }
+
+    /// Check whether a [`Texture`] carries a PNG stream eligible for decoding.
+    pub(super) fn is_png(tex: &Texture) -> bool {
+        tex.mime == "image/png" || tex.data.starts_with(&PNG_SIG)
     }
 
     /// Sample straight sRGB `[r, g, b, a]` in `0.0..=1.0` at UV `(u, v)`.
     #[inline]
     pub(super) fn sample_rgba(&self, u: f32, v: f32) -> [f32; 4] {
-        if self.width == 0 || self.height == 0 {
+        let w = self.image.width;
+        let h = self.image.height;
+        if w == 0 || h == 0 {
             return [1.0; 4];
         }
         let u = if u.is_finite() { u } else { 0.0 };
         let v = if v.is_finite() { v } else { 0.0 };
-        let w = self.width;
-        let h = self.height;
         if self.nearest {
             let uu = wrap_coord(u, self.wrap_s);
             let vv = wrap_coord(v, self.wrap_t);
@@ -120,13 +123,13 @@ impl DecodedTexture {
 
     #[inline]
     fn fetch(&self, x: usize, y: usize) -> [f32; 4] {
-        let idx = (y * self.width + x) * 4;
+        let idx = (y * self.image.width + x) * 4;
         const INV_255: f32 = 1.0 / 255.0;
         [
-            self.rgba[idx] as f32 * INV_255,
-            self.rgba[idx + 1] as f32 * INV_255,
-            self.rgba[idx + 2] as f32 * INV_255,
-            self.rgba[idx + 3] as f32 * INV_255,
+            self.image.rgba[idx] as f32 * INV_255,
+            self.image.rgba[idx + 1] as f32 * INV_255,
+            self.image.rgba[idx + 2] as f32 * INV_255,
+            self.image.rgba[idx + 3] as f32 * INV_255,
         ]
     }
 }
@@ -163,22 +166,42 @@ fn wrap_index(i: isize, len: usize, mode: WrapMode) -> usize {
 /// 4 (Grayscale+Alpha), and 6 (RGBA), and all 5 PNG scanline filters.
 /// Rejects images larger than [`MAX_PNG_DIM`] on either axis or exceeding [`MAX_PNG_BYTES`].
 pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
+    decode_png_with_budget(bytes, MAX_PNG_BYTES)
+}
+
+/// Decode a PNG enforcing an explicit decoded RGBA byte cap `max_rgba_bytes` (capped at [`MAX_PNG_BYTES`]).
+/// Rejects over-budget images at `IHDR` before inflating or allocating pixel buffers.
+pub(super) fn decode_png_with_budget(
+    bytes: &[u8],
+    max_rgba_bytes: usize,
+) -> Result<DecodedImage, String> {
     if bytes.len() < 8 || bytes[..8] != PNG_SIG {
         return Err("invalid PNG signature".into());
     }
+    let rgba_limit = max_rgba_bytes.min(MAX_PNG_BYTES);
     let mut pos = 8usize;
 
     let mut width = 0u32;
     let mut height = 0u32;
     let mut color_type = 0u8;
     let mut seen_ihdr = false;
+    let mut seen_plte = false;
+    let mut seen_trns = false;
+    let mut seen_idat = false;
+    let mut idat_finished = false;
     let mut seen_iend = false;
+    let mut chunk_count = 0usize;
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut trns: Vec<u8> = Vec::new();
-    let mut idat_slices: Vec<&[u8]> = Vec::new();
+    let mut first_idat: Option<&[u8]> = None;
+    let mut idat_buf: Vec<u8> = Vec::new();
     let mut total_idat_len = 0usize;
 
     while pos < bytes.len() {
+        chunk_count += 1;
+        if chunk_count > MAX_PNG_CHUNKS {
+            return Err(format!("PNG chunk count exceeds limit {MAX_PNG_CHUNKS}"));
+        }
         if pos + 12 > bytes.len() {
             return Err("truncated PNG chunk header".into());
         }
@@ -258,34 +281,64 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
                 .checked_mul(height as usize)
                 .and_then(|px| px.checked_mul(4))
                 .ok_or_else(|| "PNG decoded size overflow".to_string())?;
-            if rgba_bytes > MAX_PNG_BYTES {
+            if rgba_bytes > rgba_limit {
                 return Err(format!(
-                    "PNG decoded RGBA size {rgba_bytes} exceeds limit {MAX_PNG_BYTES}"
+                    "PNG decoded RGBA size {rgba_bytes} exceeds limit {rgba_limit}"
                 ));
             }
             seen_ihdr = true;
             continue;
         }
 
+        if seen_idat && &tag != b"IDAT" {
+            idat_finished = true;
+        }
+
         match &tag {
             b"IHDR" => return Err("duplicate PNG IHDR chunk".into()),
             b"PLTE" => {
+                if seen_plte {
+                    return Err("duplicate PNG PLTE chunk".into());
+                }
+                if seen_idat {
+                    return Err("PNG PLTE chunk must appear before IDAT".into());
+                }
+                if matches!(color_type, 0 | 4) {
+                    return Err("PNG PLTE chunk not allowed for grayscale color type".into());
+                }
                 if data.is_empty() || data.len() % 3 != 0 || data.len() > 256 * 3 {
                     return Err("invalid PNG PLTE chunk length".into());
                 }
-                palette.clear();
                 palette.reserve(data.len() / 3);
                 for rgb in data.chunks_exact(3) {
                     palette.push([rgb[0], rgb[1], rgb[2]]);
                 }
+                seen_plte = true;
             }
             b"tRNS" => {
+                if seen_trns {
+                    return Err("duplicate PNG tRNS chunk".into());
+                }
+                if seen_idat {
+                    return Err("PNG tRNS chunk must appear before IDAT".into());
+                }
+                if color_type == 3 && !seen_plte {
+                    return Err("PNG tRNS chunk must appear after PLTE for indexed images".into());
+                }
                 if data.len() > 256 {
                     return Err("invalid PNG tRNS chunk length".into());
                 }
                 trns = data.to_vec();
+                seen_trns = true;
             }
             b"IDAT" => {
+                if idat_finished {
+                    return Err("non-contiguous PNG IDAT chunks".into());
+                }
+                seen_idat = true;
+                if data.is_empty() {
+                    continue;
+                }
                 total_idat_len = total_idat_len
                     .checked_add(data.len())
                     .ok_or_else(|| "PNG IDAT size overflow".to_string())?;
@@ -294,7 +347,15 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
                         "PNG compressed IDAT size {total_idat_len} exceeds limit {MAX_PNG_BYTES}"
                     ));
                 }
-                idat_slices.push(data);
+                if idat_buf.is_empty() && first_idat.is_none() {
+                    first_idat = Some(data);
+                } else {
+                    if let Some(first) = first_idat.take() {
+                        idat_buf.reserve(first.len() + data.len());
+                        idat_buf.extend_from_slice(first);
+                    }
+                    idat_buf.extend_from_slice(data);
+                }
             }
             b"IEND" => {
                 if !data.is_empty() {
@@ -303,11 +364,19 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
                 seen_iend = true;
                 break;
             }
-            _ => {}
+            _ => {
+                // Bit 5 of the first tag byte is 0 for critical chunks (ISO/IEC 15948).
+                if (tag[0] & 0x20) == 0 {
+                    return Err(format!(
+                        "unknown critical PNG chunk {:?}",
+                        String::from_utf8_lossy(&tag)
+                    ));
+                }
+            }
         }
     }
 
-    if !seen_ihdr || !seen_iend || idat_slices.is_empty() {
+    if !seen_ihdr || !seen_iend || !seen_idat || total_idat_len == 0 {
         return Err("incomplete PNG stream (missing IHDR, IDAT, or IEND)".into());
     }
     if color_type == 3 && palette.is_empty() {
@@ -338,18 +407,12 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
         ));
     }
 
-    let owned_idat: Vec<u8>;
-    let zlib_bytes: &[u8] = if idat_slices.len() == 1 {
-        idat_slices[0]
+    let zlib_bytes: &[u8] = if !idat_buf.is_empty() {
+        &idat_buf
+    } else if let Some(first) = first_idat {
+        first
     } else {
-        owned_idat = {
-            let mut buf = Vec::with_capacity(total_idat_len);
-            for s in idat_slices {
-                buf.extend_from_slice(s);
-            }
-            buf
-        };
-        &owned_idat
+        return Err("PNG has no compressed image data".into());
     };
 
     let raw = inflate_zlib(zlib_bytes, expected_raw_len)?;
@@ -529,8 +592,7 @@ fn inflate_zlib(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
         return Err("preset zlib dictionaries are not supported".into());
     }
 
-    let deflate_payload = &data[2..data.len() - 4];
-    let mut br = BitReader::new(deflate_payload);
+    let mut br = BitReader::new(&data[2..]);
     let mut out = Vec::with_capacity(max_out.min(65536));
 
     loop {
@@ -565,13 +627,12 @@ fn inflate_zlib(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
         }
     }
 
-    // Verify Adler-32 trailer (last 4 bytes of zlib stream).
-    let expected_adler = u32::from_be_bytes([
-        data[data.len() - 4],
-        data[data.len() - 3],
-        data[data.len() - 2],
-        data[data.len() - 1],
-    ]);
+    // Read the 4-byte Adler-32 trailer at the exact byte-aligned boundary after BFINAL.
+    br.align_byte();
+    let trailer = br
+        .read_bytes(4)
+        .map_err(|_| "truncated zlib Adler-32 trailer".to_string())?;
+    let expected_adler = u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
     if adler32(&out) != expected_adler {
         return Err("zlib Adler-32 checksum mismatch".into());
     }
@@ -678,24 +739,59 @@ struct HuffmanTable {
     symbols: Vec<u16>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HuffmanKind {
+    CodeLength,
+    LitLen,
+    Dist,
+}
+
 impl HuffmanTable {
-    fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
+    fn from_lengths(lengths: &[u8], kind: HuffmanKind) -> Result<Self, String> {
+        let max_allowed = match kind {
+            HuffmanKind::CodeLength => 7,
+            HuffmanKind::LitLen | HuffmanKind::Dist => MAX_BITS,
+        };
         let mut counts = [0u16; MAX_BITS + 1];
+        let mut max_len = 0usize;
         for &len in lengths {
-            if usize::from(len) > MAX_BITS {
-                return Err("Huffman code length exceeds 15".into());
+            let l = usize::from(len);
+            if l > max_allowed {
+                return Err(format!("Huffman code length {l} exceeds {max_allowed}"));
             }
-            if len > 0 {
-                counts[usize::from(len)] += 1;
+            if l > 0 {
+                counts[l] += 1;
+                max_len = max_len.max(l);
             }
         }
 
-        // Validate code space (reject over-subscribed Huffman trees).
+        if max_len == 0 {
+            return match kind {
+                HuffmanKind::Dist => Ok(Self {
+                    fast: [0; FAST_SIZE],
+                    counts,
+                    symbols: Vec::new(),
+                }),
+                HuffmanKind::CodeLength | HuffmanKind::LitLen => {
+                    Err("empty Huffman tree".into())
+                }
+            };
+        }
+
+        // Validate Kraft code space against both over-subscribed and under-subscribed trees
+        // (matching RFC 1951 / zlib inflate_table rules).
         let mut left = 1i32;
-        for &c in &counts[1..=MAX_BITS] {
+        for &c in &counts[1..=max_len] {
             left = (left << 1) - i32::from(c);
             if left < 0 {
                 return Err("over-subscribed Huffman tree".into());
+            }
+        }
+        if left > 0 {
+            let single_symbol_ok =
+                matches!(kind, HuffmanKind::LitLen | HuffmanKind::Dist) && max_len == 1 && counts[1] == 1;
+            if !single_symbol_ok {
+                return Err("incomplete (under-subscribed) Huffman tree".into());
             }
         }
 
@@ -807,8 +903,8 @@ fn fixed_huffman_trees() -> Result<(HuffmanTable, HuffmanTable), String> {
     }
     let dist_lengths = [5u8; 32];
     Ok((
-        HuffmanTable::from_lengths(&lit_lengths)?,
-        HuffmanTable::from_lengths(&dist_lengths)?,
+        HuffmanTable::from_lengths(&lit_lengths, HuffmanKind::LitLen)?,
+        HuffmanTable::from_lengths(&dist_lengths, HuffmanKind::Dist)?,
     ))
 }
 
@@ -827,7 +923,7 @@ fn read_dynamic_trees(br: &mut BitReader<'_>) -> Result<(HuffmanTable, HuffmanTa
     for &idx in &CL_ORDER[..hclen] {
         cl_lengths[idx] = br.read_bits(3)? as u8;
     }
-    let cl_tree = HuffmanTable::from_lengths(&cl_lengths)?;
+    let cl_tree = HuffmanTable::from_lengths(&cl_lengths, HuffmanKind::CodeLength)?;
 
     let total = hlit + hdist;
     let mut lengths = Vec::with_capacity(total);
@@ -866,8 +962,8 @@ fn read_dynamic_trees(br: &mut BitReader<'_>) -> Result<(HuffmanTable, HuffmanTa
     if lengths[256] == 0 {
         return Err("dynamic Huffman table missing end-of-block symbol 256".into());
     }
-    let lit_tree = HuffmanTable::from_lengths(&lengths[..hlit])?;
-    let dist_tree = HuffmanTable::from_lengths(&lengths[hlit..])?;
+    let lit_tree = HuffmanTable::from_lengths(&lengths[..hlit], HuffmanKind::LitLen)?;
+    let dist_tree = HuffmanTable::from_lengths(&lengths[hlit..], HuffmanKind::Dist)?;
     Ok((lit_tree, dist_tree))
 }
 

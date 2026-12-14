@@ -50,6 +50,9 @@ impl Frame {
         let near = direction.len() * 1e-4;
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for &p in &mesh.verts {
+            if !p.is_finite() {
+                return Err("cannot render mesh with non-finite vertex coordinates".into());
+            }
             let d = (p - eye).dot(axes.fwd).max(near);
             lo = lo.min(d);
             hi = hi.max(d);

@@ -1227,6 +1227,9 @@ fn render_framebuffer_fast(
     if frame.is_none() && (mesh.faces.is_empty() || mesh.verts.is_empty()) {
         return Err("cannot render empty mesh".into());
     }
+    if mesh.verts.iter().any(|p| !p.is_finite()) {
+        return Err("cannot render mesh with non-finite vertex coordinates".into());
+    }
 
     // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
     struct RenderTri {
@@ -1395,13 +1398,26 @@ fn render_framebuffer_fast(
             let ssao_vp = if let Some(frame) = frame {
                 for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                     let [x, y, d] = frame.project(p);
-                    *dst = [x as f32, y as f32, frame.buffer_depth(d) as f32];
+                    let bd = frame.buffer_depth(d);
+                    if !(x.is_finite() && y.is_finite() && bd.is_finite()) {
+                        return Err("cannot render mesh with non-finite projected vertices".into());
+                    }
+                    *dst = [x as f32, y as f32, bd as f32];
                 }
                 *vp
             } else {
                 let vpw = (vp.2 - vp.0) as f64;
                 let vph = (vp.3 - vp.1) as f64;
                 let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
+                if !(u_min.is_finite()
+                    && u_max.is_finite()
+                    && v_min.is_finite()
+                    && v_max.is_finite()
+                    && d_min.is_finite()
+                    && d_max.is_finite())
+                {
+                    return Err("cannot render mesh with non-finite projected bounds".into());
+                }
                 let u_mid = 0.5 * (u_min + u_max);
                 let v_mid = 0.5 * (v_min + v_max);
                 let u_span = (u_max - u_min).max(1e-4);
@@ -1410,6 +1426,9 @@ fn render_framebuffer_fast(
                 let inv_d_span = 1.0 / d_span;
                 let label_pad = if options.hide_labels { 0.0 } else { 22.0f64.min(vph * 0.12) };
                 let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
+                if !(scale.is_finite() && inv_d_span.is_finite()) {
+                    return Err("cannot render mesh with non-finite view scale".into());
+                }
                 let cx = vp.0 as f64 + 0.5 * vpw;
                 let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
 
@@ -1417,6 +1436,9 @@ fn render_framebuffer_fast(
                     let sx = cx + (p.dot(cam.right) - u_mid) * scale;
                     let sy = cy - (p.dot(cam.up) - v_mid) * scale;
                     let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
+                    if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
+                        return Err("cannot render mesh with non-finite projected vertices".into());
+                    }
                     *dst = [sx as f32, sy as f32, sz as f32];
                 }
 
@@ -1424,10 +1446,10 @@ fn render_framebuffer_fast(
                 let half_u = 0.5 * (u_max - u_min) * scale;
                 let half_v = 0.5 * (v_max - v_min) * scale;
                 (
-                    ((cx - half_u).floor() as i32 - 2).max(vp.0),
-                    ((cy - half_v).floor() as i32 - 2).max(vp.1),
-                    ((cx + half_u).ceil() as i32 + 2).min(vp.2),
-                    ((cy + half_v).ceil() as i32 + 2).min(vp.3),
+                    ((cx - half_u).floor() as i32).saturating_sub(2).clamp(vp.0, vp.2),
+                    ((cy - half_v).floor() as i32).saturating_sub(2).clamp(vp.1, vp.3),
+                    ((cx + half_u).ceil() as i32).saturating_add(2).clamp(vp.0, vp.2),
+                    ((cy + half_v).ceil() as i32).saturating_add(2).clamp(vp.1, vp.3),
                 )
             };
             let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
@@ -2131,6 +2153,25 @@ fn raster_tri_studio_translucent(
     }
 }
 
+#[inline]
+fn finite_clamp_f32(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+#[inline]
+fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 fn render_framebuffer_studio(
     mesh: &PolyMesh,
     width: usize,
@@ -2142,31 +2183,96 @@ fn render_framebuffer_studio(
     if frame.is_none() && (mesh.faces.is_empty() || mesh.verts.is_empty()) {
         return Err("cannot render empty mesh".into());
     }
+    if mesh.verts.iter().any(|p| !p.is_finite()) {
+        return Err("cannot render mesh with non-finite vertex coordinates".into());
+    }
 
-    // Decode material PNG textures once per render call, deduplicating shared Arc buffers.
-    let mut decoded_textures: Vec<texture::DecodedTexture> = Vec::new();
-    let mut tex_cache: std::collections::HashMap<(usize, usize, [u16; 4]), Option<usize>> =
-        std::collections::HashMap::new();
-    let mut decode_slot = |tex_opt: Option<&crate::mesh::Texture>| -> Option<usize> {
-        let tex = tex_opt?;
-        let key = (tex.data.as_ptr() as usize, tex.data.len(), tex.sampler);
-        if let Some(&cached) = tex_cache.get(&key) {
-            return cached;
+    // Only decode textures referenced by faces that actually carry corner UVs.
+    let mut need_base_tex = vec![false; mesh.materials.len()];
+    let mut need_emissive_tex = vec![false; mesh.materials.len()];
+    for f in &mesh.faces {
+        if !f.uvs.is_empty() && f.uvs.len() == f.verts.len() {
+            let mid = f.mat_id as usize;
+            if let Some(mat) = mesh.materials.get(mid) {
+                if mat.base_color_tex.is_some() {
+                    need_base_tex[mid] = true;
+                }
+                if mat.emissive_tex.is_some() {
+                    need_emissive_tex[mid] = true;
+                }
+            }
         }
-        let decoded = texture::DecodedTexture::from_mesh_texture(tex).ok().map(|dt| {
-            let idx = decoded_textures.len();
-            decoded_textures.push(dt);
-            idx
-        });
-        tex_cache.insert(key, decoded);
-        decoded
+    }
+
+    // Decode referenced PNG textures once per unique image content, sharing Arc<DecodedImage>
+    // across materials and samplers under a hard per-scene decoded byte budget.
+    type CachedDecoded = Option<std::sync::Arc<texture::DecodedImage>>;
+    type ContentBucket = Vec<(std::sync::Arc<[u8]>, CachedDecoded)>;
+    let mut decoded_textures: Vec<texture::DecodedTexture> = Vec::new();
+    let mut ptr_image_cache: std::collections::HashMap<(usize, usize), CachedDecoded> =
+        std::collections::HashMap::new();
+    let mut content_image_cache: std::collections::HashMap<u64, ContentBucket> =
+        std::collections::HashMap::new();
+    let mut slot_cache: std::collections::HashMap<(usize, [u16; 4]), usize> =
+        std::collections::HashMap::new();
+    let mut remaining_tex_budget = texture::MAX_SCENE_TEXTURE_BYTES;
+
+    let mut decode_slot = |tex_opt: Option<&crate::mesh::Texture>, needed: bool| -> Option<usize> {
+        if !needed {
+            return None;
+        }
+        let tex = tex_opt?;
+        let ptr_key = (tex.data.as_ptr() as usize, tex.data.len());
+        let shared_img = if let Some(cached) = ptr_image_cache.get(&ptr_key) {
+            cached.as_ref().map(std::sync::Arc::clone)
+        } else {
+            let hash = hash_bytes_fnv1a(&tex.data);
+            let bucket = content_image_cache.entry(hash).or_default();
+            let resolved = if let Some((_, existing)) =
+                bucket.iter().find(|(raw, _)| **raw == *tex.data)
+            {
+                existing.as_ref().map(std::sync::Arc::clone)
+            } else {
+                let decoded = if texture::DecodedTexture::is_png(tex) {
+                    texture::decode_png_with_budget(&tex.data, remaining_tex_budget)
+                        .ok()
+                        .map(|img| {
+                            remaining_tex_budget =
+                                remaining_tex_budget.saturating_sub(img.rgba.len());
+                            std::sync::Arc::new(img)
+                        })
+                } else {
+                    None
+                };
+                bucket.push((
+                    std::sync::Arc::clone(&tex.data),
+                    decoded.as_ref().map(std::sync::Arc::clone),
+                ));
+                decoded
+            };
+            ptr_image_cache.insert(ptr_key, resolved.as_ref().map(std::sync::Arc::clone));
+            resolved
+        }?;
+
+        let slot_key = (std::sync::Arc::as_ptr(&shared_img) as usize, tex.sampler);
+        if let Some(&idx) = slot_cache.get(&slot_key) {
+            return Some(idx);
+        }
+        let idx = decoded_textures.len();
+        decoded_textures.push(texture::DecodedTexture::from_decoded_image(
+            shared_img,
+            tex.sampler,
+        ));
+        slot_cache.insert(slot_key, idx);
+        Some(idx)
     };
     let mat_slots: Vec<StudioMatSlot> = mesh
         .materials
         .iter()
-        .map(|m| StudioMatSlot {
-            base_tex: decode_slot(m.base_color_tex.as_ref()),
-            emissive_tex: decode_slot(m.emissive_tex.as_ref()),
+        .enumerate()
+        .map(|(mi, m)| StudioMatSlot {
+            base_tex: decode_slot(m.base_color_tex.as_ref(), need_base_tex[mi]),
+            emissive_tex: decode_slot(m.emissive_tex.as_ref(), need_emissive_tex[mi]),
         })
         .collect();
 
@@ -2200,25 +2306,40 @@ fn render_framebuffer_studio(
             base_tex,
             emissive_tex,
         ) = if let Some(mat) = material {
-            let raw_a = mat.color[3].clamp(0.0, 1.0);
-            let trans = mat.transmission.clamp(0.0, 1.0);
+            let raw_a = finite_clamp_f32(mat.color[3], 0.0, 1.0, 1.0);
+            let trans = finite_clamp_f32(mat.transmission, 0.0, 1.0, 0.0);
             let eff_a = if trans > 1e-4 && raw_a >= 0.995 {
                 (1.0 - 0.72 * trans).clamp(0.12, 0.95)
             } else {
                 raw_a
             };
-            let em_s = mat.emissive_strength.max(0.0);
+            let em_s = if mat.emissive_strength.is_nan() || mat.emissive_strength <= 0.0 {
+                0.0
+            } else {
+                mat.emissive_strength.min(1e6)
+            };
+            let em_chan = |c: f32| -> f32 {
+                if c.is_nan() || c <= 0.0 || em_s <= 0.0 {
+                    0.0
+                } else {
+                    (c.min(1e6) * em_s).min(1e6)
+                }
+            };
             (
-                [mat.color[0], mat.color[1], mat.color[2]],
                 [
-                    mat.emissive[0] * em_s,
-                    mat.emissive[1] * em_s,
-                    mat.emissive[2] * em_s,
+                    finite_clamp_f32(mat.color[0], 0.0, 1.0, 0.78),
+                    finite_clamp_f32(mat.color[1], 0.0, 1.0, 0.80),
+                    finite_clamp_f32(mat.color[2], 0.0, 1.0, 0.84),
                 ],
-                mat.metallic.clamp(0.0, 1.0),
-                mat.roughness.clamp(0.04, 1.0),
+                [
+                    em_chan(mat.emissive[0]),
+                    em_chan(mat.emissive[1]),
+                    em_chan(mat.emissive[2]),
+                ],
+                finite_clamp_f32(mat.metallic, 0.0, 1.0, 0.0),
+                finite_clamp_f32(mat.roughness, 0.04, 1.0, 0.55),
                 trans,
-                mat.ior.clamp(1.0, 3.0),
+                finite_clamp_f32(mat.ior, 1.0, 3.0, 1.5),
                 eff_a,
                 raw_a,
                 mat.double_sided,
@@ -2249,7 +2370,7 @@ fn render_framebuffer_studio(
             let avg_a = f
                 .colors
                 .iter()
-                .map(|c| c[3].clamp(0.0, 1.0) * inv_n)
+                .map(|c| finite_clamp_f32(c[3], 0.0, 1.0, 1.0) * inv_n)
                 .sum::<f32>();
             alpha = if has_mat {
                 (alpha * avg_a).clamp(0.0, 1.0)
@@ -2267,7 +2388,7 @@ fn render_framebuffer_studio(
             if !has_colors {
                 return base_rgb;
             }
-            let c = f.colors[ci].map(|v| v.clamp(0.0, 1.0));
+            let c = f.colors[ci].map(|v| finite_clamp_f32(v, 0.0, 1.0, 0.0));
             if has_mat {
                 [base_rgb[0] * c[0], base_rgb[1] * c[1], base_rgb[2] * c[2]]
             } else {
@@ -2419,7 +2540,13 @@ fn render_framebuffer_studio(
                 let ssao_vp = if let Some(frame) = frame {
                     for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                         let [x, y, d] = frame.project(p);
-                        *dst = [x as f32, y as f32, frame.buffer_depth(d) as f32];
+                        let bd = frame.buffer_depth(d);
+                        if !(x.is_finite() && y.is_finite() && bd.is_finite()) {
+                            return Err(
+                                "cannot render mesh with non-finite projected vertices".into(),
+                            );
+                        }
+                        *dst = [x as f32, y as f32, bd as f32];
                     }
                     *vp
                 } else {
@@ -2427,6 +2554,15 @@ fn render_framebuffer_studio(
                     let vph = (vp.3 - vp.1) as f64;
                     let (u_min, u_max, v_min, v_max, d_min, d_max) =
                         project_view_bounds(&mesh.verts, cam);
+                    if !(u_min.is_finite()
+                        && u_max.is_finite()
+                        && v_min.is_finite()
+                        && v_max.is_finite()
+                        && d_min.is_finite()
+                        && d_max.is_finite())
+                    {
+                        return Err("cannot render mesh with non-finite projected bounds".into());
+                    }
                     let u_mid = 0.5 * (u_min + u_max);
                     let v_mid = 0.5 * (v_min + v_max);
                     let u_span = (u_max - u_min).max(1e-4);
@@ -2439,6 +2575,9 @@ fn render_framebuffer_studio(
                         22.0f64.min(vph * 0.12)
                     };
                     let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
+                    if !(scale.is_finite() && inv_d_span.is_finite()) {
+                        return Err("cannot render mesh with non-finite view scale".into());
+                    }
                     let cx = vp.0 as f64 + 0.5 * vpw;
                     let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
 
@@ -2446,16 +2585,29 @@ fn render_framebuffer_studio(
                         let sx = cx + (p.dot(cam.right) - u_mid) * scale;
                         let sy = cy - (p.dot(cam.up) - v_mid) * scale;
                         let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
+                        if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
+                            return Err(
+                                "cannot render mesh with non-finite projected vertices".into(),
+                            );
+                        }
                         *dst = [sx as f32, sy as f32, sz as f32];
                     }
 
                     let half_u = 0.5 * (u_max - u_min) * scale;
                     let half_v = 0.5 * (v_max - v_min) * scale;
                     (
-                        ((cx - half_u).floor() as i32 - 2).max(vp.0),
-                        ((cy - half_v).floor() as i32 - 2).max(vp.1),
-                        ((cx + half_u).ceil() as i32 + 2).min(vp.2),
-                        ((cy + half_v).ceil() as i32 + 2).min(vp.3),
+                        ((cx - half_u).floor() as i32)
+                            .saturating_sub(2)
+                            .clamp(vp.0, vp.2),
+                        ((cy - half_v).floor() as i32)
+                            .saturating_sub(2)
+                            .clamp(vp.1, vp.3),
+                        ((cx + half_u).ceil() as i32)
+                            .saturating_add(2)
+                            .clamp(vp.0, vp.2),
+                        ((cy + half_v).ceil() as i32)
+                            .saturating_add(2)
+                            .clamp(vp.1, vp.3),
                     )
                 };
 
@@ -2803,13 +2955,22 @@ pub fn render_view_png_with_quality(
 
 /// Fast 4-wide SIMD screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.
 fn apply_ssao_and_silhouettes(fb: &mut Framebuffer, vp: (i32, i32, i32, i32)) {
-    let x0 = (vp.0 + 1).max(1) as usize;
-    let x1 = (vp.2 - 1).min(fb.w as i32 - 1) as usize;
-    let y0 = (vp.1 + 1).max(1) as usize;
-    let y1 = (vp.3 - 1).min(fb.h as i32 - 1) as usize;
-    if x0 >= x1 || y0 >= y1 {
+    if fb.w < 3 || fb.h < 3 || fb.zbuf.len() < fb.w * fb.h || fb.rgb.len() < fb.w * fb.h * 3 {
         return;
     }
+    let max_x = (fb.w - 1).min(i32::MAX as usize) as i32;
+    let max_y = (fb.h - 1).min(i32::MAX as usize) as i32;
+    let x0_i = vp.0.saturating_add(1).clamp(1, max_x);
+    let x1_i = vp.2.saturating_sub(1).clamp(0, max_x);
+    let y0_i = vp.1.saturating_add(1).clamp(1, max_y);
+    let y1_i = vp.3.saturating_sub(1).clamp(0, max_y);
+    if x0_i >= x1_i || y0_i >= y1_i {
+        return;
+    }
+    let x0 = x0_i as usize;
+    let x1 = x1_i as usize;
+    let y0 = y0_i as usize;
+    let y1 = y1_i as usize;
     let w = fb.w;
     let zbuf = &fb.zbuf;
     let v_1_5 = F32x4::splat(1.5);
