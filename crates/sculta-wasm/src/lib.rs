@@ -508,6 +508,26 @@ pub unsafe extern "C" fn sculta_session_export(
     part_len: usize,
     size: u32,
 ) -> u32 {
+    // SAFETY: Both pointer/length pairs are forwarded unchanged.
+    unsafe { sculta_session_export_opts(id, ext_ptr, ext_len, part_ptr, part_len, size, 0, 1) }
+}
+
+/// A file writer can defer marking the scene until the bytes have reached the destination.
+///
+/// # Safety
+///
+/// Both pointer/length pairs must be readable as in `sculta_session_export`.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_export_opts(
+    id: u32,
+    ext_ptr: *const u8,
+    ext_len: usize,
+    part_ptr: *const u8,
+    part_len: usize,
+    size: u32,
+    is_scene: u32,
+    mark: u32,
+) -> u32 {
     // SAFETY: Caller upholds the `# Safety` contract for `ext_ptr`/`ext_len`.
     let ext = match unsafe { read_utf8(ext_ptr, ext_len) } {
         Ok(s) => s.trim_start_matches('.').to_lowercase(),
@@ -524,38 +544,39 @@ pub unsafe extern "C" fn sculta_session_export(
         let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        if ext == "glb" {
-            return match scene.export_part_glb_bytes(part_opt.as_deref()) {
-                Ok(bytes) => {
-                    scene.mark_exported();
-                    s.set_ok_bytes(bytes)
-                }
-                Err(e) => s.set_err(e.to_string()),
+        let bytes_res = if is_scene != 0 {
+            if part_opt.is_some() {
+                return s.set_err("Choose 'part' or 'scene=true' for export, not both");
+            }
+            scene.export_scene_bytes(&ext).map_err(|e| e.to_string())
+        } else if ext == "glb" {
+            scene.export_part_glb_bytes(part_opt.as_deref()).map_err(|e| e.to_string())
+        } else {
+            let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+                Ok(m) => m,
+                Err(e) => return s.set_err(e.to_string()),
             };
-        }
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
-            Ok(m) => m,
-            Err(e) => return s.set_err(e.to_string()),
-        };
-        let is_png = ext == "png";
-        let bytes_res = match ext.as_str() {
-            "png" => {
-                let sz = if size == 0 { 512 } else { size as usize };
-                sculta_core::render::render_quad_png_bytes(&mesh, sz)
+            match ext.as_str() {
+                "png" => {
+                    let sz = if size == 0 { 512 } else { size as usize };
+                    sculta_core::render::render_quad_png_bytes(&mesh, sz)
+                }
+                "svg" => {
+                    let title = part_opt.as_deref().unwrap_or("SCULTA PART");
+                    sculta_core::render::render_blueprint_svg_string_with_unit(&mesh, title, scene.unit)
+                        .map(|svg| svg.into_bytes())
+                }
+                other => scene.export_mesh_bytes(&mesh, other),
             }
-            "svg" => {
-                let title = part_opt.as_deref().unwrap_or("SCULTA PART");
-                sculta_core::render::render_blueprint_svg_string_with_unit(&mesh, title, scene.unit)
-                    .map(|svg| svg.into_bytes())
-            }
-            other => scene.export_mesh_bytes(&mesh, other),
         };
         match bytes_res {
             Ok(bytes) => {
-                if is_png {
-                    scene.mark_rendered();
-                } else {
-                    scene.mark_exported();
+                if mark != 0 {
+                    if ext == "png" {
+                        scene.mark_rendered();
+                    } else {
+                        scene.mark_exported();
+                    }
                 }
                 s.set_ok_bytes(bytes)
             }
@@ -794,6 +815,19 @@ pub unsafe extern "C" fn sculta_session_export_scene_png_view(
             Ok(bytes) => s.set_ok_bytes(bytes),
             Err(e) => s.set_err(e.to_string()),
         }
+    })
+}
+
+/// Record a successful file write or Blender conversion in the serialized MCP session.
+#[no_mangle]
+pub extern "C" fn sculta_session_mark_exported(id: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.mark_exported();
+        s.set_ok_str("OK")
     })
 }
 
