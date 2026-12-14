@@ -95,11 +95,13 @@ Add Sculta's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **900 `o
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "<project dir>"]
     }
   }
 }
 ```
+
+Replace `<project dir>` with the folder the agent may read and write. `--root` (repeatable) confines `eval`/`export` outputs and `load()`/`import()` to it, so a steered agent cannot overwrite files outside the project or read arbitrary paths; without it the servers stay unrestricted. See the File-access roots section of [docs/reference/apis.md](docs/reference/apis.md).
 
 Or invoke directly from any shell-capable agent:
 ```bash
