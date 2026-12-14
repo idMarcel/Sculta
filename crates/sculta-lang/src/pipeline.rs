@@ -42,6 +42,17 @@ enum Tok {
     Percent,
     Slash,
     SlashSlash,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    KwIf,
+    KwElse,
+    KwAnd,
+    KwOr,
+    KwNot,
     Newline,
     Eof,
 }
@@ -66,8 +77,76 @@ impl Tok {
             Tok::Slash => "'/'".into(),
             Tok::SlashSlash => "'//'".into(),
             Tok::Newline => "end of line".into(),
+            Tok::EqEq => "'=='".into(),
+            Tok::BangEq => "'!='".into(),
+            Tok::Lt => "'<'".into(),
+            Tok::Le => "'<='".into(),
+            Tok::Gt => "'>'".into(),
+            Tok::Ge => "'>='".into(),
+            Tok::KwIf => "'if'".into(),
+            Tok::KwElse => "'else'".into(),
+            Tok::KwAnd => "'and'".into(),
+            Tok::KwOr => "'or'".into(),
+            Tok::KwNot => "'not'".into(),
             Tok::Eof => "end of input".into(),
         }
+    }
+
+    /// Source spelling of this token. Re-tokenizing the joined spellings yields the same tokens,
+    /// which is how a persisted macro keeps its definition across `eval` calls.
+    fn source_text(&self) -> String {
+        match self {
+            Tok::Ident(s) => s.clone(),
+            Tok::Num(v) => format!("{v:?}"),
+            Tok::Str(s) if s.contains('"') => format!("'{s}'"),
+            Tok::Str(s) => format!("\"{s}\""),
+            Tok::LParen => "(".into(),
+            Tok::RParen => ")".into(),
+            Tok::LBracket => "[".into(),
+            Tok::RBracket => "]".into(),
+            Tok::Comma => ",".into(),
+            Tok::Eq => "=".into(),
+            Tok::Pipe => "|".into(),
+            Tok::Plus => "+".into(),
+            Tok::Minus => "-".into(),
+            Tok::Star => "*".into(),
+            Tok::Percent => "%".into(),
+            Tok::Slash => "/".into(),
+            Tok::SlashSlash => "//".into(),
+            Tok::EqEq => "==".into(),
+            Tok::BangEq => "!=".into(),
+            Tok::Lt => "<".into(),
+            Tok::Le => "<=".into(),
+            Tok::Gt => ">".into(),
+            Tok::Ge => ">=".into(),
+            Tok::KwIf => "if".into(),
+            Tok::KwElse => "else".into(),
+            Tok::KwAnd => "and".into(),
+            Tok::KwOr => "or".into(),
+            Tok::KwNot => "not".into(),
+            Tok::Newline => ";".into(),
+            Tok::Eof => String::new(),
+        }
+    }
+}
+
+/// Canonical source text for a run of tokens (see [`Tok::source_text`]).
+fn render_tokens(toks: &[(Tok, usize)]) -> String {
+    toks.iter()
+        .map(|(t, _)| t.source_text())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn keyword_or_ident(s: String) -> Tok {
+    match s.as_str() {
+        "if" => Tok::KwIf,
+        "else" => Tok::KwElse,
+        "and" => Tok::KwAnd,
+        "or" => Tok::KwOr,
+        "not" => Tok::KwNot,
+        _ => Tok::Ident(s),
     }
 }
 
@@ -148,8 +227,28 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 i += 1;
             }
             '=' => {
-                out.push((Tok::Eq, line));
-                i += 1;
+                if chars.get(i + 1) == Some(&'=') {
+                    out.push((Tok::EqEq, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Eq, line));
+                    i += 1;
+                }
+            }
+            '!' if chars.get(i + 1) == Some(&'=') => {
+                out.push((Tok::BangEq, line));
+                i += 2;
+            }
+            '<' | '>' => {
+                let or_equal = chars.get(i + 1) == Some(&'=');
+                let tok = match (c, or_equal) {
+                    ('<', false) => Tok::Lt,
+                    ('<', true) => Tok::Le,
+                    ('>', false) => Tok::Gt,
+                    _ => Tok::Ge,
+                };
+                out.push((tok, line));
+                i += if or_equal { 2 } else { 1 };
             }
             '|' => {
                 out.push((Tok::Pipe, line));
@@ -252,7 +351,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                     i += 1;
                 }
                 let s: String = chars[start..i].iter().collect();
-                out.push((Tok::Ident(s), line));
+                out.push((keyword_or_ident(s), line));
             }
             _ => return Err(format!("line {line}: unexpected character '{c}'")),
         }
@@ -1036,6 +1135,50 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// Evaluate `lhs op rhs` for numbers, strings (axis names included), and booleans (`==`/`!=` only).
+fn compare_vals(op: &Tok, lhs: &Val, rhs: &Val, ctx: &str) -> Result<bool, String> {
+    let ord = match (lhs, rhs) {
+        (Val::Num(a), Val::Num(b)) => a.partial_cmp(b),
+        (Val::Bool(a), Val::Bool(b)) if matches!(op, Tok::EqEq | Tok::BangEq) => Some(a.cmp(b)),
+        (Val::Bool(_), Val::Bool(_)) => {
+            return Err(format!("{ctx}: booleans support only == and !="));
+        }
+        (Val::Str(_) | Val::BareAxis(_), Val::Str(_) | Val::BareAxis(_)) => {
+            Some(lhs.as_str(ctx)?.cmp(rhs.as_str(ctx)?))
+        }
+        _ => {
+            return Err(format!(
+                "{ctx}: cannot compare {} with {}",
+                val_kind(lhs),
+                val_kind(rhs)
+            ))
+        }
+    };
+    let Some(ord) = ord else {
+        return Err(format!("{ctx}: undefined comparison"));
+    };
+    match op {
+        Tok::EqEq => Ok(ord.is_eq()),
+        Tok::BangEq => Ok(ord.is_ne()),
+        Tok::Lt => Ok(ord.is_lt()),
+        Tok::Le => Ok(ord.is_le()),
+        Tok::Gt => Ok(ord.is_gt()),
+        Tok::Ge => Ok(ord.is_ge()),
+        _ => Err(format!("{ctx}: not a comparison operator")),
+    }
+}
+
+fn val_kind(v: &Val) -> &'static str {
+    match v {
+        Val::Num(_) => "number",
+        Val::Bool(_) => "bool",
+        Val::Str(_) => "string",
+        Val::BareAxis(_) => "axis name",
+        Val::List(_) => "list",
+        Val::Mesh(_) => "mesh",
+    }
+}
+
 #[derive(Clone)]
 struct MacroParam {
     name: String,
@@ -1045,6 +1188,9 @@ struct MacroParam {
 #[derive(Clone)]
 struct MacroDef {
     params: Vec<MacroParam>,
+    /// The macro's own tokens: its `def` statement followed by an `Eof` sentinel.
+    /// `body_start`, `body_end` and parameter default ranges index into this stream.
+    toks: Arc<[(Tok, usize)]>,
     body_start: usize,
     body_end: usize,
 }
@@ -1057,7 +1203,7 @@ struct NameOnlyMaterial {
 }
 
 struct Parser<'a> {
-    toks: Vec<(Tok, usize)>,
+    toks: Arc<[(Tok, usize)]>,
     pos: usize,
     depth: usize,
     stmts: usize,
@@ -1077,6 +1223,9 @@ struct Parser<'a> {
     invariant_err: Option<crate::LangError>,
     /// First name-only assignment for each material in this evaluation.
     name_only_mats: HashMap<String, NameOnlyMaterial>,
+    /// Index of the `if` that filters the list comprehension whose iterable is being parsed.
+    /// It is a filter rather than a conditional expression.
+    comp_filter_if: Option<usize>,
 }
 
 #[inline]
@@ -1273,7 +1422,19 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Tok::Ident(s) if s == "def")
             && !matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::Eq))
         {
-            return self.parse_def_stmt();
+            let def_start = self.pos;
+            let name = self.parse_def_stmt()?;
+            if !name.starts_with('_') {
+                let source = render_tokens(&self.toks[def_start..self.pos]);
+                self.scene.set_macro(
+                    name,
+                    sculta_core::scene::StoredMacro {
+                        source,
+                        line: stmt_line,
+                    },
+                );
+            }
+            return Ok(());
         }
         if matches!(
             self.toks.get(self.pos..self.pos + 3),
@@ -1395,7 +1556,10 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_def_stmt(&mut self) -> Result<(), String> {
+    /// Parse `def name(params) = body` at the current position and register it. Leaves the
+    /// position at the statement's end and returns the macro name.
+    fn parse_def_stmt(&mut self) -> Result<String, String> {
+        let def_start = self.pos;
         let def_line = self.line();
         self.bump(); // 'def'
         let macro_name = match self.bump() {
@@ -1520,14 +1684,51 @@ impl<'a> Parser<'a> {
                 "line {def_line}: macro '{macro_name}' requires a body expression after '='"
             ));
         }
+        // The macro keeps its own tokens, so it stays callable after this eval ends.
+        let mut own: Vec<(Tok, usize)> = self.toks[def_start..body_end].to_vec();
+        own.push((Tok::Eof, def_line));
+        let params = params
+            .into_iter()
+            .map(|mut p| {
+                p.default_range = p
+                    .default_range
+                    .map(|(a, b)| (a - def_start, b - def_start));
+                p
+            })
+            .collect();
         self.macros.insert(
-            macro_name,
+            macro_name.clone(),
             MacroDef {
                 params,
-                body_start,
-                body_end,
+                toks: Arc::from(own),
+                body_start: body_start - def_start,
+                body_end: body_end - def_start,
             },
         );
+        Ok(macro_name)
+    }
+
+    /// Re-register the scene's persisted macros for this eval. Keeps `_`-prefixed local macros.
+    fn reload_persisted_macros(&mut self) -> Result<(), String> {
+        self.macros.retain(|name, _| name.starts_with('_'));
+        let stored: Vec<(String, sculta_core::scene::StoredMacro)> = self
+            .scene
+            .macros()
+            .iter()
+            .map(|(name, m)| (name.clone(), m.clone()))
+            .collect();
+        for (name, m) in stored {
+            let mut toks = tokenize(&m.source).map_err(|e| format!("macro '{name}': {e}"))?;
+            for (_, line) in &mut toks {
+                *line += m.line.saturating_sub(1);
+            }
+            let saved_toks = std::mem::replace(&mut self.toks, Arc::from(toks));
+            let saved_pos = std::mem::replace(&mut self.pos, 0);
+            let res = self.parse_def_stmt();
+            self.toks = saved_toks;
+            self.pos = saved_pos;
+            res.map_err(|e| format!("macro '{name}': {e}"))?;
+        }
         Ok(())
     }
 
@@ -1545,7 +1746,7 @@ impl<'a> Parser<'a> {
         self.enter()?;
         let res = (|| {
             let head_start = self.pos;
-            let mut cur = self.parse_add()?;
+            let mut cur = self.parse_cond()?;
             let head_ident = if self.pos == head_start + 1 {
                 if let Tok::Ident(ref id) = self.toks[head_start].0 {
                     Some(id.clone())
@@ -1622,6 +1823,159 @@ impl<'a> Parser<'a> {
         })();
         self.leave();
         res
+    }
+
+    /// Conditional `then if cond else otherwise`. Only the taken branch is evaluated. The other
+    /// branch is skipped token by token, so it never runs CSG and never divides by zero.
+    fn parse_cond(&mut self) -> Result<Val, String> {
+        let start = self.pos;
+        let Some(if_pos) = self.find_cond_if(start) else {
+            return self.parse_or();
+        };
+        self.enter()?;
+        let res = self.parse_cond_branches(start, if_pos);
+        self.leave();
+        res
+    }
+
+    fn parse_cond_branches(&mut self, start: usize, if_pos: usize) -> Result<Val, String> {
+        let ctx = format!("line {}: conditional", self.toks[if_pos].1);
+        // The condition comes after the first branch in the source, so read it first.
+        self.pos = if_pos + 1;
+        let cond = self.parse_or()?;
+        self.expect(&Tok::KwElse)?;
+        let else_start = self.pos;
+        if cond.as_bool(&ctx)? {
+            self.pos = start;
+            let val = self.parse_or()?;
+            if self.pos != if_pos {
+                return Err(format!(
+                    "line {}: unexpected {} before 'if'",
+                    self.line(),
+                    self.peek().describe()
+                ));
+            }
+            self.pos = self.skip_expr(else_start, &[]);
+            Ok(val)
+        } else {
+            self.pos = else_start;
+            self.parse_cond()
+        }
+    }
+
+    /// Index of the `if` that makes the expression starting at `start` a conditional. Only
+    /// tokens up to the end of that expression are inspected. A comprehension filter `if` is not one.
+    fn find_cond_if(&self, start: usize) -> Option<usize> {
+        let mut k = start;
+        let mut depth = 0usize;
+        loop {
+            let (tok, _) = self.toks.get(k)?;
+            match tok {
+                Tok::Eof => return None,
+                Tok::LParen | Tok::LBracket => depth += 1,
+                Tok::RParen | Tok::RBracket if depth == 0 => return None,
+                Tok::RParen | Tok::RBracket => depth -= 1,
+                Tok::KwIf if depth == 0 => {
+                    return (Some(k) != self.comp_filter_if).then_some(k);
+                }
+                Tok::Newline | Tok::Comma | Tok::Pipe | Tok::KwElse if depth == 0 => return None,
+                Tok::Ident(s) if depth == 0 && s == "for" => return None,
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+
+    /// Index where the expression starting at `k` ends, without evaluating it. Depth-0 `stops`
+    /// keywords end the skipped operand too.
+    fn skip_expr(&self, mut k: usize, stops: &[Tok]) -> usize {
+        let mut depth = 0usize;
+        loop {
+            let Some((tok, _)) = self.toks.get(k) else {
+                return k;
+            };
+            match tok {
+                Tok::Eof => return k,
+                Tok::LParen | Tok::LBracket => depth += 1,
+                Tok::RParen | Tok::RBracket if depth == 0 => return k,
+                Tok::RParen | Tok::RBracket => depth -= 1,
+                Tok::Newline | Tok::Comma | Tok::Pipe if depth == 0 => return k,
+                Tok::Ident(s) if depth == 0 && s == "for" => return k,
+                t if depth == 0 && stops.contains(t) => return k,
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+
+    fn parse_or(&mut self) -> Result<Val, String> {
+        let mut lhs = self.parse_and()?;
+        while matches!(self.peek(), Tok::KwOr) {
+            let ctx = format!("line {}: 'or'", self.line());
+            self.bump();
+            if lhs.as_bool(&ctx)? {
+                // Short-circuit: the right operand is not evaluated.
+                self.pos = self.skip_expr(self.pos, &[Tok::KwOr, Tok::KwIf, Tok::KwElse]);
+                lhs = Val::Bool(true);
+            } else {
+                let rhs = self.parse_and()?;
+                lhs = Val::Bool(rhs.as_bool(&ctx)?);
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<Val, String> {
+        let mut lhs = self.parse_not()?;
+        while matches!(self.peek(), Tok::KwAnd) {
+            let ctx = format!("line {}: 'and'", self.line());
+            self.bump();
+            if !lhs.as_bool(&ctx)? {
+                self.pos = self.skip_expr(
+                    self.pos,
+                    &[Tok::KwAnd, Tok::KwOr, Tok::KwIf, Tok::KwElse],
+                );
+                lhs = Val::Bool(false);
+            } else {
+                let rhs = self.parse_not()?;
+                lhs = Val::Bool(rhs.as_bool(&ctx)?);
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self) -> Result<Val, String> {
+        if !matches!(self.peek(), Tok::KwNot) {
+            return self.parse_cmp();
+        }
+        let ctx = format!("line {}: 'not'", self.line());
+        self.bump();
+        self.enter()?;
+        let res = match self.parse_not() {
+            Ok(v) => v.as_bool(&ctx).map(|b| Val::Bool(!b)),
+            Err(e) => Err(e),
+        };
+        self.leave();
+        res
+    }
+
+    /// One comparison (`a < b`). Comparisons do not chain.
+    fn parse_cmp(&mut self) -> Result<Val, String> {
+        let lhs = self.parse_add()?;
+        let op = match self.peek() {
+            op @ (Tok::EqEq | Tok::BangEq | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge) => op.clone(),
+            _ => return Ok(lhs),
+        };
+        let ctx = format!("line {}: comparison", self.line());
+        self.bump();
+        let rhs = self.parse_add()?;
+        if matches!(
+            self.peek(),
+            Tok::EqEq | Tok::BangEq | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+        ) {
+            return Err(format!("{ctx}: comparisons do not chain; combine them with 'and'"));
+        }
+        Ok(Val::Bool(compare_vals(&op, &lhs, &rhs, &ctx)?))
     }
 
     fn parse_add(&mut self) -> Result<Val, String> {
@@ -1855,6 +2209,10 @@ impl<'a> Parser<'a> {
         if body_start == for_pos {
             return Err(format!("{ctx}: missing expression before 'for'"));
         }
+        let close = self
+            .find_comp_close(for_pos)
+            .ok_or_else(|| format!("{ctx}: missing ']'"))?;
+        let filter_if = self.find_comp_filter_if(for_pos, close);
         self.pos = for_pos + 1; // past 'for'
         let (var_names, unpack) = self.parse_comp_targets(&ctx)?;
         match self.bump() {
@@ -1867,19 +2225,25 @@ impl<'a> Parser<'a> {
                 ))
             }
         }
-        let items = if matches!(self.peek(), Tok::Ident(s) if s == "range")
-            && matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::LParen))
-        {
-            self.bump(); // "range"
-            let (r_pos, r_kw) = self.parse_call_args()?;
-            self.expect(&Tok::RBracket)?;
-            pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, &ctx)?
-        } else {
-            let iter_val = self.parse_pipe()?;
-            self.expect(&Tok::RBracket)?;
-            pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, &ctx)?
+        let saved_filter = std::mem::replace(&mut self.comp_filter_if, filter_if);
+        let items = self.parse_comp_iter(&ctx);
+        self.comp_filter_if = saved_filter;
+        let items = items?;
+        let filter_start = match filter_if {
+            Some(fi) if self.pos == fi => Some(fi + 1),
+            Some(_) => {
+                return Err(format!(
+                    "line {}: unexpected {} in list comprehension",
+                    self.line(),
+                    self.peek().describe()
+                ))
+            }
+            None => {
+                self.expect(&Tok::RBracket)?;
+                None
+            }
         };
-        let after_bracket = self.pos;
+        let after_bracket = close + 1;
 
         let prev_vars: Vec<(String, Option<Val>)> = var_names
             .iter()
@@ -1901,6 +2265,20 @@ impl<'a> Parser<'a> {
                     let values = pipe_expr::unpack_comp_item(item, var_names.len(), idx, item_count, &ctx)?;
                     for (name, v) in var_names.iter().zip(values) {
                         self.vars.insert(name.clone(), v);
+                    }
+                }
+                if let Some(fs) = filter_start {
+                    self.pos = fs;
+                    let keep = self.parse_pipe()?;
+                    if self.pos != close {
+                        return Err(format!(
+                            "line {}: unexpected {} in list comprehension filter",
+                            self.line(),
+                            self.peek().describe()
+                        ));
+                    }
+                    if !keep.as_bool(&ctx)? {
+                        continue;
                     }
                 }
                 self.pos = body_start;
@@ -1929,6 +2307,49 @@ impl<'a> Parser<'a> {
         }
         self.pos = after_bracket;
         Ok(Val::List(eval_res?))
+    }
+
+    /// Parse the iterable of a comprehension. Leaves the position at the filter `if` or at `]`.
+    fn parse_comp_iter(&mut self, ctx: &str) -> Result<Vec<Val>, String> {
+        if matches!(self.peek(), Tok::Ident(s) if s == "range")
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::LParen))
+        {
+            self.bump(); // "range"
+            let (r_pos, r_kw) = self.parse_call_args()?;
+            return pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, ctx);
+        }
+        let iter_val = self.parse_pipe()?;
+        pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, ctx)
+    }
+
+    /// Index of the `]` closing the comprehension whose `for` is at `from`.
+    fn find_comp_close(&self, from: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for k in from..self.toks.len() {
+            match &self.toks[k].0 {
+                Tok::Eof => return None,
+                Tok::LParen | Tok::LBracket => depth += 1,
+                Tok::RParen => depth = depth.saturating_sub(1),
+                Tok::RBracket if depth == 0 => return Some(k),
+                Tok::RBracket => depth -= 1,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Depth-0 `if` between the comprehension's `for` and its closing `]`, if any.
+    fn find_comp_filter_if(&self, for_pos: usize, close: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for k in for_pos + 1..close {
+            match &self.toks[k].0 {
+                Tok::LParen | Tok::LBracket => depth += 1,
+                Tok::RParen | Tok::RBracket => depth = depth.saturating_sub(1),
+                Tok::KwIf if depth == 0 => return Some(k),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Loop targets after `for`: `x`, `x, z`, `(x, z)`, `(x, z,)` or `(x,)`.
@@ -2015,6 +2436,7 @@ impl<'a> Parser<'a> {
         }
 
         let saved_pos = self.pos;
+        let saved_toks = std::mem::replace(&mut self.toks, Arc::clone(&mdef.toks));
         self.macro_depth += 1;
         let mut shadowed: Vec<(String, Option<Val>)> = Vec::with_capacity(mdef.params.len());
 
@@ -2065,6 +2487,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos = saved_pos;
+        self.toks = saved_toks;
         self.macro_depth = self.macro_depth.saturating_sub(1);
         result
     }
@@ -2474,6 +2897,7 @@ impl<'a> Parser<'a> {
                 for (k, &v) in self.scene.scalars() {
                     self.vars.insert(k.clone(), Val::Num(v));
                 }
+                self.reload_persisted_macros()?;
                 return Ok(Val::Bool(true));
             }
             "units" | "unit" => {
@@ -2499,6 +2923,7 @@ impl<'a> Parser<'a> {
                 for (k, &v) in self.scene.scalars() {
                     self.vars.insert(k.clone(), Val::Num(v));
                 }
+                self.reload_persisted_macros()?;
                 return Ok(Val::Bool(true));
             }
             "del" | "remove" => {
@@ -2508,6 +2933,11 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("tag"))
                     .ok_or(format!("{ctx}: missing part name"))?
                     .as_str(&ctx)?;
+                let local = self.macros.remove(target).is_some();
+                let persisted = self.scene.remove_macro(target);
+                if local || persisted {
+                    return Ok(Val::Bool(true));
+                }
                 self.scene
                     .remove_part(target)
                     .map_err(|e| format!("{ctx}: {e}"))?;
@@ -4415,7 +4845,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         vars.insert(k.clone(), Val::Num(v));
     }
     let mut p = Parser {
-        toks,
+        toks: Arc::from(toks),
         pos: 0,
         depth: 0,
         stmts: 0,
@@ -4434,7 +4864,10 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         refined_reads: Vec::new(),
         invariant_err: None,
         name_only_mats: HashMap::new(),
+        comp_filter_if: None,
     };
+    p.reload_persisted_macros()
+        .map_err(crate::LangError::Message)?;
     p.run().map_err(|msg| {
         p.invariant_err
             .take()
