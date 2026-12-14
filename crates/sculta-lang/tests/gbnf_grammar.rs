@@ -496,6 +496,11 @@ fn grammar_and_parser_agree_on_comments_strings_and_comprehensions() {
         "p = box(1,1,1) | mat(\"a\\b\nc\")",
         "pairs = [(7,2)] + [(4,3)]\na = [i // j for (i,j,) in pairs]",
         "p = icosphere(1) | mat(\"tile_\" + 1)",
+        "r = 1 if 2 >= 1 and not 3 != 3 else 0 if 1 <= 0 else 4",
+        "r = 1 if 1 == 1 or x < \"y\" else -1",
+        "xs = [i if i > 2 else 0 for i in range(5) if i != 3]",
+        "xs = [i for i in ([0, 1, 2, 3] if true else [1]) if i % 2 == 0]",
+        "def sq(x, k=2) = x * k\nr = sq(3)",
     ] {
         eval_script(&mut Scene::new(), Dialect::Pipe, script)
             .unwrap_or_else(|err| panic!("{script:?}: {err}"));
@@ -511,6 +516,8 @@ fn grammar_and_parser_agree_on_comments_strings_and_comprehensions() {
         "p = box(1,1,1) | mat('missing)",
         "x = [i for (i,,j) in pairs]",
         "p = box(1, # ignored ; 2, 3)",
+        "r = 1 if 2 > 1",
+        "r = 1 < 2 < 3",
     ] {
         assert!(eval_script(&mut Scene::new(), Dialect::Pipe, invalid).is_err());
         assert!(stop_point(&grammar, invalid)
