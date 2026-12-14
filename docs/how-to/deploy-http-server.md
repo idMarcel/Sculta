@@ -59,7 +59,7 @@ For **agent VMs (`boat.dev`, Modal, E2B, Daytona, Colab)**: run `npx -y sculta-3
 
 ## Evaluate a script and receive a binary mesh or render
 
-Send `POST /v1/eval` with `format` set to `"glb"`, `"obj"`, `"stl"`, `"3mf"`, `"step"`, `"png"`, or `"svg"` to receive binary output plus `X-Sculta-*` invariant headers:
+Send `POST /v1/eval` with `format` set to `"glb"`, `"obj"`, `"stl"`, `"3mf"`, `"step"`, `"usda"`, `"png"`, or `"svg"` to receive binary output plus `X-Sculta-*` invariant headers:
 
 ```bash
 curl -sS -D - http://127.0.0.1:8080/v1/eval \

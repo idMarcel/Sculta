@@ -1047,7 +1047,7 @@ impl Scene {
     }
 
     /// Export ALL named scene parts and lightweight instances to in-memory bytes by extension
-    /// (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `png`, `svg`).
+    /// (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `usda`, `png`, `svg`).
     pub fn export_scene_bytes(&self, ext: &str) -> Result<Vec<u8>, SceneError> {
         self.require_unperturbed_session()?;
         match ext.trim_start_matches('.').to_lowercase().as_str() {
@@ -1082,6 +1082,15 @@ impl Scene {
                 crate::export::write_scene_step_bytes_with_unit(&refs, self.unit)
                     .map_err(SceneError::OpFailed)
             }
+            "usda" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::usda::write_scene_usda_bytes_with_unit(&refs, self.unit)
+                    .map_err(SceneError::OpFailed)
+            }
             "png" => self.render_preview_scene_bytes(512),
             "svg" => self
                 .export_blueprint_svg_scene_string()
@@ -1090,14 +1099,14 @@ impl Scene {
                 crate::export::unsupported_export_extension(
                     "scene export",
                     other,
-                    &["glb", "obj", "stl", "3mf", "step", "stp", "png", "svg"],
+                    &["glb", "obj", "stl", "3mf", "step", "stp", "usda", "png", "svg"],
                 ),
             )),
         }
     }
 
     /// Export all named scene parts as a multi-part scene file
-    /// (`.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.stp`, `.png`, `.svg`).
+    /// (`.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.stp`, `.usda`, `.png`, `.svg`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_scene_path(&self, path: &Path) -> Result<usize, SceneError> {
         self.require_unperturbed_session()?;
@@ -1114,7 +1123,7 @@ impl Scene {
                 let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
                 Ok(len)
             }
-            "glb" | "obj" | "3mf" | "stl" | "step" | "stp" | "png" | "svg" => {
+            "glb" | "obj" | "3mf" | "stl" | "step" | "stp" | "usda" | "png" | "svg" => {
                 let bytes = self.export_scene_bytes(&ext)?;
                 std::fs::write(path, &bytes).map_err(|e| SceneError::OpFailed(e.to_string()))?;
                 Ok(bytes.len())

@@ -213,6 +213,7 @@ fn content_type_for(fmt: &str) -> &'static str {
         "stl" => "model/stl",
         "3mf" => "model/3mf",
         "step" | "stp" => "application/step",
+        "usda" => "text/plain; charset=utf-8",
         "png" => "image/png",
         "svg" => "image/svg+xml",
         _ => "application/octet-stream",

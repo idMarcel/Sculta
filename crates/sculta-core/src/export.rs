@@ -1,5 +1,6 @@
 //! Native exporters: Binary glTF 2.0 (.glb), Wavefront (.obj), Binary (.stl),
-//! 3MF (.3mf), faceted STEP (.step/.stp), and Blender (.blend via optional Blender CLI bridge).
+//! 3MF (.3mf), faceted STEP (.step/.stp), OpenUSD ASCII (.usda), and Blender
+//! (.blend via optional Blender CLI bridge).
 
 use crate::analytic::ortho_ref_dir;
 use crate::math::Vec3;
@@ -10,6 +11,12 @@ use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+
+pub mod usda;
+pub use usda::{
+    write_scene_usda_bytes_with_unit, write_usda, write_usda_bytes, write_usda_bytes_with_unit,
+    write_usda_with_unit,
+};
 
 /// Convert a single sRGB channel `[0, 1]` to linear light (IEC 61966-2-1) for glTF 2.0 `baseColorFactor`.
 #[inline]
@@ -2790,7 +2797,7 @@ const EXPORT_ROUTES: &[(&str, &str)] = &[
     ("gltf", "glb"),
     ("off", "obj"),
     ("ply", "stl"),
-    ("usd", "glb"),
+    ("usd", "usda"),
     ("usdz", "glb"),
     ("vrml", "glb"),
     ("wrl", "glb"),
@@ -2836,7 +2843,7 @@ fn one_edit_apart(a: &str, b: &str) -> bool {
     }
 }
 
-/// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes,
+/// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `usda`) into memory bytes,
 /// treating model coordinates as metres.
 pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
     export_mesh_bytes_with_unit(mesh, ext, Unit::Meter)
@@ -2844,7 +2851,7 @@ pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> 
 
 /// Export by extension string into memory bytes for a model authored in `unit`.
 ///
-/// - `3mf` / `step` / `stp`: coordinates are kept in model units and the unit is declared in the file.
+/// - `3mf` / `step` / `stp` / `usda`: coordinates are kept in model units and the unit is declared in the file.
 /// - `glb`: glTF is defined in metres, so positions are scaled from `unit` to metres.
 /// - `obj` / `stl`: no unit field exists; coordinates are written in model units (slicers read STL as mm).
 pub fn export_mesh_bytes_with_unit(
@@ -2858,10 +2865,11 @@ pub fn export_mesh_bytes_with_unit(
         "stl" => write_stl_binary_bytes(mesh),
         "3mf" => write_3mf_bytes_with_unit(mesh, unit),
         "step" | "stp" => write_step_bytes_with_unit(mesh, unit),
+        "usda" => usda::write_usda_bytes_with_unit(mesh, unit),
         other => Err(unsupported_export_extension(
             "export",
             other,
-            &["glb", "obj", "stl", "3mf", "step", "stp"],
+            &["glb", "obj", "stl", "3mf", "step", "stp", "usda"],
         )),
     }
 }
@@ -3036,13 +3044,13 @@ pub(crate) fn write_named_blend_with_unit(
 }
 
 const MESH_FILE_FORMATS: &[&str] = &[
-    "glb", "obj", "stl", "3mf", "step", "stp",
+    "glb", "obj", "stl", "3mf", "step", "stp", "usda",
     #[cfg(not(target_arch = "wasm32"))]
     "blend",
 ];
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCENE_FILE_FORMATS: &[&str] = &[
-    "glb", "blend", "obj", "3mf", "stl", "step", "stp", "png", "svg",
+    "glb", "blend", "obj", "3mf", "stl", "step", "stp", "usda", "png", "svg",
 ];
 
 /// Check a native mesh or scene file extension without opening the output path.
@@ -3061,13 +3069,13 @@ pub fn validate_export_path(path: &Path, scene: bool) -> Result<(), String> {
     }
 }
 
-/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, and .blend on native),
+/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, .usda, and .blend on native),
 /// treating model coordinates as metres.
 pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     export_mesh_with_unit(mesh, path, Unit::Meter)
 }
 
-/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, and .blend on native)
+/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, .usda, and .blend on native)
 /// for a model authored in `unit` (see [`export_mesh_bytes_with_unit`] for per-format behaviour).
 pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
     export_mesh_with_name(mesh, path, unit, "sculta_mesh")
@@ -3090,6 +3098,7 @@ pub(crate) fn export_mesh_with_name(
         "stl" => write_stl_binary(mesh, path),
         "3mf" => write_3mf_with_unit(mesh, path, unit),
         "step" | "stp" => write_step_with_unit(mesh, path, unit),
+        "usda" => usda::write_usda_with_unit(mesh, path, unit),
         #[cfg(not(target_arch = "wasm32"))]
         "blend" => write_named_blend_with_unit(mesh, path, unit, name),
         _ => Err(unsupported_export_extension("export", &ext, MESH_FILE_FORMATS)),

@@ -271,7 +271,7 @@ async function main() {
     // Ask the engine for its format-specific diagnostic before opening any file.
     // This preserves JSON errors and conversion hints (e.g. FBX via GLB).
     if (outPaths.length > 1) {
-      const supported = new Set(["glb", "obj", "stl", "3mf", "step", "stp", "svg", "png", "blend"]);
+      const supported = new Set(["glb", "obj", "stl", "3mf", "step", "stp", "usda", "svg", "png", "blend"]);
       for (const path of outPaths) {
         const ext = extname(path).slice(1).toLowerCase();
         if (supported.has(ext)) continue;

@@ -48,7 +48,7 @@ await Promise.all([
 ]);
 ```
 
-Supported `exportMesh` formats are `"glb"`, `"step"`, `"stp"`, `"3mf"`, `"stl"`, `"obj"`, `"svg"`, and `"png"`.
+Supported `exportMesh` formats are `"glb"`, `"step"`, `"stp"`, `"3mf"`, `"usda"`, `"stl"`, `"obj"`, `"svg"`, and `"png"`.
 
 ## Cloudflare Workers (zero boilerplate)
 
