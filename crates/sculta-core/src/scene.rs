@@ -223,6 +223,9 @@ pub struct Scene {
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
     pub eval_warnings: Vec<String>,
+    /// Bones, part bindings, poses and clips from `bone(...)`, `bind(...)`, `pose(...)` and `key(...)`.
+    /// Boxed so `Scene` stays small inside enums that also carry a bare mesh.
+    pub rig: Box<crate::rig::Rig>,
 }
 
 impl Default for Scene {
@@ -269,6 +272,7 @@ impl Scene {
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
+            rig: Box::default(),
         }
     }
 
@@ -822,7 +826,7 @@ impl Scene {
 
     // The flag belongs to the scene history. Attaching it to a node would
     // wrongly imply that we know which individual parts were affected.
-    fn mark_approximate_glb(&self, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    pub(crate) fn mark_approximate_glb(&self, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         if !self.boolean_approximate {
             return Ok(bytes);
         }
@@ -833,7 +837,7 @@ impl Scene {
 
     /// Per-node glTF `extras`: the part's validity and size (in model units), its export pivot, and any
     /// attached local OBB `decal_anchors`, so downstream renderers and QA steps can consume them directly.
-    fn node_extras(
+    pub(crate) fn node_extras(
         &self,
         local_mesh: &PolyMesh,
         inv: &MeshInvariants,
