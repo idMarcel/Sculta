@@ -5,7 +5,7 @@
 //!   `(V, F, connectivity, material, smooth, UV)` signature, then recovers exact
 //!   rigid + scale transforms (`Trs`) from "deep-transformed" copies via fast
 //!   pointer/translation paths and a deterministic 4-point canonical basis
-//!   (`L = B * A^-1`, verified across every vertex to `< 1e-4 * diag`).
+//!   (`L = B * A^-1`, verified along each axis of every vertex).
 //! - **Layer 3 (`int4` ScenePackPolicy):** A ~200-byte integer-only quantized
 //!   MLP (`12 -> 16 -> 4`, `~0.5 µs` CPU/WASM, bit-exact) that selects per-cluster
 //!   packaging (`Standalone`, `DataInstance`, `GpuInstance`, or
@@ -491,7 +491,7 @@ fn compute_mesh_signature(mesh: &PolyMesh) -> MeshSignature {
 
 /// Select 4 well-conditioned spanning vertex indices `[i0, i1, i2, i3]` on `mesh`
 /// using greedy max-distance / max-area / max-volume selection with a 1.01 tie margin.
-fn select_canonical_frame(mesh: &PolyMesh) -> Option<([usize; 4], [[f64; 3]; 3], f64)> {
+fn select_canonical_frame(mesh: &PolyMesh) -> Option<([usize; 4], [[f64; 3]; 3])> {
     let nv = mesh.verts.len();
     if nv < 4 {
         return None;
@@ -550,7 +550,7 @@ fn select_canonical_frame(mesh: &PolyMesh) -> Option<([usize; 4], [[f64; 3]; 3],
 
     let a = [[e1.x, e2.x, e3.x], [e1.y, e2.y, e3.y], [e1.z, e2.z, e3.z]];
     let a_inv = mat3_inv(&a)?;
-    Some(([i0, i1, i2, i3], a_inv, diag))
+    Some(([i0, i1, i2, i3], a_inv))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,10 +561,10 @@ enum MatchKind {
 }
 
 /// Recover an exact `Trs` mapping `proto` vertices onto `cand` vertices (`cand ≈ trs(proto)`).
-/// Runs in O(V) with strict full-mesh verification (`max_err <= 1e-4 * diag`).
+/// Runs in O(V) with full-mesh verification.
 fn solve_trs_between(
     proto: &PolyMesh,
-    proto_frame: Option<([usize; 4], [[f64; 3]; 3], f64)>,
+    proto_frame: Option<([usize; 4], [[f64; 3]; 3])>,
     cand: &PolyMesh,
 ) -> Option<(Trs, MatchKind)> {
     let nv = proto.verts.len();
@@ -578,20 +578,17 @@ fn solve_trs_between(
         }
     }
 
-    let diag = proto_frame
-        .map(|(_, _, d)| d)
-        .unwrap_or_else(|| proto.aabb().size().len())
-        .max(1e-6);
-    let cand_diag = cand.aabb().size().len().max(1e-6);
-    let tol = 1e-4 * diag.max(cand_diag);
-    let tol_sq = tol * tol;
+    // Allow f64 transform roundoff well below glTF's f32 precision. A long
+    // sheet's width must never determine how much of its thickness we discard.
+    let tol = cand.aabb().size() * 1e-10;
+    let matches = |d: Vec3| d.x.abs() <= tol.x && d.y.abs() <= tol.y && d.z.abs() <= tol.z;
 
     // Fast path 1 & 2: pure translation (including identity)
     let dt = cand.verts[0] - proto.verts[0];
     let mut pure_trans = true;
     for i in 1..nv {
         let diff = (proto.verts[i] + dt) - cand.verts[i];
-        if diff.len_sq() > tol_sq {
+        if !matches(diff) {
             pure_trans = false;
             break;
         }
@@ -606,7 +603,7 @@ fn solve_trs_between(
     }
 
     // General path 3: 4-point canonical frame -> L = B * A^-1, t = q0 - L * p0
-    let ([i0, i1, i2, i3], a_inv, _) = proto_frame?;
+    let ([i0, i1, i2, i3], a_inv) = proto_frame?;
     let p0 = proto.verts[i0];
     let q0 = cand.verts[i0];
     let f1 = cand.verts[i1] - q0;
@@ -619,10 +616,10 @@ fn solve_trs_between(
     let l_clean = trs.linear_mat3();
     let t_clean = Vec3::new(trs.translation[0], trs.translation[1], trs.translation[2]);
 
-    // Full O(V) verification pass: guarantee zero visual error across every vertex
+    // Check the recovered transform against every vertex, including those outside the frame.
     for i in 0..nv {
         let pred = proto.verts[i].mul_mat3(&l_clean) + t_clean;
-        if (pred - cand.verts[i]).len_sq() > tol_sq {
+        if !matches(pred - cand.verts[i]) {
             return None;
         }
     }
@@ -679,7 +676,7 @@ pub fn deduplicate_scene_nodes<'a>(nodes: &[SceneExportNode<'a>]) -> Deduplicate
     struct ProtoEntry<'a> {
         proto_idx: usize,
         mesh: &'a Arc<PolyMesh>,
-        frame: Option<([usize; 4], [[f64; 3]; 3], f64)>,
+        frame: Option<([usize; 4], [[f64; 3]; 3])>,
         frame_computed: bool,
     }
 

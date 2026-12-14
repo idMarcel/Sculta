@@ -85,7 +85,14 @@ pub fn effective_pivot(mesh: &PolyMesh, settings: &ExportSettings) -> Vec3 {
 /// The mesh to write for a part and where its node goes: geometry moved so the pivot sits at the
 /// origin, with the effective smoothing set. `None` when the part can be written as it is.
 fn prepare_mesh(mesh: &PolyMesh, settings: &ExportSettings) -> Option<(PolyMesh, Vec3)> {
-    let pivot = effective_pivot(mesh, settings);
+    prepare_at_pivot(mesh, settings, effective_pivot(mesh, settings))
+}
+
+fn prepare_at_pivot(
+    mesh: &PolyMesh,
+    settings: &ExportSettings,
+    pivot: Vec3,
+) -> Option<(PolyMesh, Vec3)> {
     let (angle, weighted) = effective_smoothing(mesh, settings);
     let moved = pivot.x.abs() > 1e-12 || pivot.y.abs() > 1e-12 || pivot.z.abs() > 1e-12;
     let own = (
@@ -109,6 +116,14 @@ pub fn prepare_part(mesh: &Arc<PolyMesh>, settings: &ExportSettings) -> (Arc<Pol
     match prepare_mesh(mesh, settings) {
         Some((m, pivot)) => (Arc::new(m), pivot),
         None => (Arc::clone(mesh), Vec3::ZERO),
+    }
+}
+
+/// Apply scene smoothing without shifting the origin used by the instance transforms.
+pub(crate) fn prepare_instance(mesh: &Arc<PolyMesh>, settings: &ExportSettings) -> Arc<PolyMesh> {
+    match prepare_at_pivot(mesh, settings, Vec3::ZERO) {
+        Some((m, _)) => Arc::new(m),
+        None => Arc::clone(mesh),
     }
 }
 

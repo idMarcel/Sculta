@@ -903,9 +903,16 @@ impl Scene {
             .values()
             .map(|entry| crate::export_opts::prepare_part(&entry.mesh, &self.export_settings))
             .collect();
-        let mut nodes: Vec<SceneExportNode<'_>> = Vec::with_capacity(
-            self.parts.len() + self.instances.values().map(Vec::len).sum::<usize>(),
-        );
+        // All placements in a set share one prototype, even with a smoothing override.
+        let prototypes: Vec<_> = self
+            .instances
+            .values()
+            .filter_map(|list| {
+                let mesh = &list.first()?.mesh;
+                Some((list, crate::export_opts::prepare_instance(mesh, &self.export_settings)))
+            })
+            .collect();
+        let mut nodes = Vec::with_capacity(self.parts.len() + self.total_instance_count());
         for (name, (mesh, pivot)) in self.parts.keys().zip(&prepared) {
             nodes.push(SceneExportNode {
                 name: name.as_str(),
@@ -914,12 +921,12 @@ impl Scene {
                 trs: Trs::from_translation(*pivot),
             });
         }
-        for inst_list in self.instances.values() {
-            for inst in inst_list {
+        for (inst_list, mesh) in &prototypes {
+            for inst in inst_list.iter() {
                 nodes.push(SceneExportNode {
                     name: inst.name.as_str(),
                     group: inst.group.as_deref(),
-                    mesh: &inst.mesh,
+                    mesh,
                     trs: inst.trs,
                 });
             }

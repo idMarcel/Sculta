@@ -725,6 +725,68 @@ fn test_glb_import_copies_no_more_image_bytes_than_the_file_holds() {
 }
 
 #[test]
+fn export_preserves_thin_sheet_dimensions_during_glb_deduplication() {
+    let mut scene = sculta_core::Scene::new();
+    scene.strict_manifold = true;
+    scene.unit = sculta_core::Unit::Millimeter;
+    scene.add_box("thick", 1000., 20., 0.1, Vec3::new(0., 0., 2.05)).unwrap();
+    scene.add_box("thin", 1000., 20., 0.01, Vec3::new(0., 0., 0.005)).unwrap();
+    let bytes = scene.export_scene_glb_bytes(true).unwrap();
+    let (doc, bin) = parse_glb(&bytes);
+    let nodes = doc["nodes"].as_array().unwrap();
+    for (name, expected) in [("thick", 0.1), ("thin", 0.01)] {
+        // Read the actual Y-up geometry with its node scale, independent of Sculta metadata.
+        let node = nodes.iter().find(|n| n["name"] == name).unwrap();
+        let mesh = &doc["meshes"][node["mesh"].as_u64().unwrap() as usize];
+        let pos = &mesh["primitives"][0]["attributes"]["POSITION"];
+        let acc = &doc["accessors"][pos.as_u64().unwrap() as usize];
+        let view = &doc["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
+        let offset = view["byteOffset"].as_u64().unwrap_or(0) + acc["byteOffset"].as_u64().unwrap_or(0);
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for i in 0..acc["count"].as_u64().unwrap() {
+            let y = (offset + i * view["byteStride"].as_u64().unwrap_or(12) + 4) as usize;
+            let p = f32::from_le_bytes(bin[y..y + 4].try_into().unwrap());
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let mm = f64::from(hi - lo) * node["scale"][1].as_f64().unwrap_or(1.) * 1000.;
+        assert!((mm - expected).abs() < 1e-6, "{name} exported at {mm} mm");
+    }
+}
+
+#[test]
+fn export_keeps_local_detail_when_a_scale_almost_fits() {
+    let flat = Arc::new(make_box(1000., 20., 1., 1));
+    let mut raised = make_box(1000., 20., 2., 2);
+    raised.verts[4].z += 0.03;
+    let raised = Arc::new(raised);
+    let glb = write_scene_glb_bytes(&[("flat", &flat, [0.; 3]), ("raised", &raised, [0.; 3])], true)
+        .unwrap();
+    let (doc, _) = parse_glb(&glb);
+    assert_eq!(doc["meshes"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn export_applies_scene_smoothing_once_per_instance_prototype() {
+    use sculta_core::instancing::Trs;
+    use sculta_core::primitives::make_sphere;
+    let mut scene = sculta_core::Scene::new();
+    scene.export_settings.smooth_deg = Some(0.);
+    let ball = make_sphere(1., 32, 16, 1);
+    let flat_corners: usize = ball.faces.iter().map(|f| f.verts.len()).sum();
+    scene.set_part("ball", ball.clone()).unwrap();
+    let copies = [3., 6.].map(|x| Trs::from_translation(Vec3::new(x, 0., 0.)));
+    scene.add_instances("copy", ball, copies.to_vec(), None).unwrap();
+    let bytes = scene.export_scene_glb_bytes(true).unwrap();
+    let (doc, _) = parse_glb(&bytes);
+    assert_eq!(doc["meshes"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["nodes"].as_array().unwrap().len(), 3);
+    let pos = &doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"];
+    assert_eq!(doc["accessors"][pos.as_u64().unwrap() as usize]["count"], flat_corners);
+}
+
+#[test]
 fn test_auto_smooth_default_propagation_and_smooth_render() {
     use sculta_core::boolean::{boolean_op, BoolOp};
     use sculta_core::mesh::DEFAULT_SMOOTH_ANGLE_DEG;
