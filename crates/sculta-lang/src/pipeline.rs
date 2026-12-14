@@ -2159,12 +2159,23 @@ impl<'a> Parser<'a> {
         let saved_toks = std::mem::replace(&mut self.toks, Arc::from(toks));
         let saved_pos = std::mem::replace(&mut self.pos, 0);
         let saved_filter = self.comp_filter_if.take();
-        let res = self.parse_def_stmt();
+        // A stored macro is exactly one `def` of the name it is stored under.
+        let res = self.parse_def_stmt().and_then(|declared| {
+            while matches!(self.peek(), Tok::Newline) {
+                self.bump();
+            }
+            if !matches!(self.peek(), Tok::Eof) {
+                return Err(format!("line {}: expected a single def statement", self.line()));
+            }
+            if declared != name {
+                return Err(format!("stored under '{name}' but declares '{declared}'"));
+            }
+            Ok(())
+        });
         self.toks = saved_toks;
         self.pos = saved_pos;
         self.comp_filter_if = saved_filter;
-        res.map(|_| ())
-            .map_err(|e| format!("macro '{name}': {e}"))
+        res.map_err(|e| format!("macro '{name}': {e}"))
     }
 
     fn parse_pipe(&mut self) -> Result<Val, String> {

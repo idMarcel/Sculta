@@ -152,6 +152,46 @@ pub const MAX_STORED_MACRO_BYTES: usize = 8 * 1024;
 pub const MAX_STORED_MACRO_TOTAL_BYTES: usize = 256 * 1024;
 pub const MAX_STORED_MACRO_LINE: usize = u32::MAX as usize;
 
+/// Longest macro name `Scene::set_macro` accepts, in bytes.
+pub const MAX_STORED_MACRO_NAME_BYTES: usize = 64;
+
+/// The name a `def NAME(...)` source declares, or `None` when the source does not start with that header.
+fn declared_macro_name(source: &str) -> Option<&str> {
+    let rest = source.strip_prefix("def")?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let ident = &rest[..end];
+    let after = rest[end..].trim_start_matches([' ', '\t']);
+    let starts_ok = ident.chars().next().is_some_and(|c| !c.is_ascii_digit());
+    (starts_ok && after.starts_with('(')).then_some(ident)
+}
+
+/// True when `source` holds one statement: no `;` and no bare line break outside string literals.
+/// Continuation lines (`\` at the end of a line) are allowed, since `render_tokens` emits them.
+fn is_single_statement(source: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut prev = '\0';
+    for c in source.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                ';' => return false,
+                '\n' if prev != '\\' => return false,
+                _ => {}
+            },
+        }
+        prev = c;
+    }
+    true
+}
+
 /// A persisted `Sculta-Pipe` macro (`def name(...) = ...`). Stored as canonical source text so
 /// `sculta-core` never depends on the language crate; `sculta-lang` re-parses it on each eval.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,6 +436,12 @@ impl Scene {
     /// sources and lines, and anything that exceeds the macro count or byte limits.
     pub fn set_macro(&mut self, name: impl Into<String>, stored: StoredMacro) -> Result<(), SceneError> {
         let name = name.into();
+        if name.len() > MAX_STORED_MACRO_NAME_BYTES {
+            return Err(SceneError::InvalidMacro(format!(
+                "macro name is {} bytes; the limit is {MAX_STORED_MACRO_NAME_BYTES}",
+                name.len()
+            )));
+        }
         let name_ok = !name.is_empty()
             && !name.starts_with('_')
             && !name.starts_with(|c: char| c.is_ascii_digit())
@@ -405,9 +451,29 @@ impl Scene {
                 "'{name}' cannot be saved as a macro (names must be identifiers and must not start with '_')"
             )));
         }
-        if !stored.source.starts_with("def") || stored.source.len() <= 3 {
+        if declared_macro_name(&stored.source) != Some(name.as_str()) {
             return Err(SceneError::InvalidMacro(format!(
-                "macro '{name}' has no 'def' source text"
+                "macro '{name}' must be stored with source that declares 'def {name}(...)'"
+            )));
+        }
+        if !is_single_statement(&stored.source) {
+            return Err(SceneError::InvalidMacro(format!(
+                "macro '{name}' must be exactly one def statement"
+            )));
+        }
+        if self.parts.contains_key(&name) || self.instances.contains_key(&name) {
+            return Err(SceneError::InvalidMacro(format!(
+                "'{name}' is already a part or instance set; del(\"{name}\") it first"
+            )));
+        }
+        if self.instance_set_with_node(&name).is_some() {
+            return Err(SceneError::InvalidMacro(format!(
+                "'{name}' is already an instance node; choose another macro name"
+            )));
+        }
+        if self.scalars.contains_key(&name) {
+            return Err(SceneError::InvalidMacro(format!(
+                "'{name}' is already a variable; del(\"{name}\") is not available for variables, so choose another macro name"
             )));
         }
         if stored.line == 0 || stored.line > MAX_STORED_MACRO_LINE {
@@ -1573,6 +1639,16 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         self.require_unperturbed_session()?;
         let name = name.into();
+        if self.macros.contains_key(&name) {
+            return Err(SceneError::OpFailed(format!(
+                "part '{name}' has the name of a macro. del(\"{name}\") the macro first, or choose another part name"
+            )));
+        }
+        if self.instances.contains_key(&name) {
+            return Err(SceneError::OpFailed(format!(
+                "part '{name}' has the name of instance set '{name}'. Pick another part name or another inst(..., name=)"
+            )));
+        }
         if let Some(set) = self.instance_set_with_node(&name) {
             return Err(SceneError::OpFailed(format!(
                 "part '{name}' has the name of a node of instance set '{set}'. \
@@ -1879,7 +1955,7 @@ impl Scene {
                 group: clean_group.clone(),
             })
             .collect();
-        // Check the actual generated names before replacing any existing set.
+        // Check the generated node names, then the set name, before replacing any existing set.
         for member in &entries {
             let node = &member.name;
             if self.parts.contains_key(node) {
@@ -1888,11 +1964,33 @@ impl Scene {
                      Pick another name= or rename the part"
                 )));
             }
+            if self.macros.contains_key(node) {
+                return Err(SceneError::OpFailed(format!(
+                    "inst '{name}' would export a node '{node}', which is already a macro. \
+                     Pick another name= or del(\"{node}\") the macro first"
+                )));
+            }
+            if node != &name && self.instances.contains_key(node) {
+                return Err(SceneError::OpFailed(format!(
+                    "inst '{name}' would export a node '{node}', which is already an instance set"
+                )));
+            }
             if let Some(owner) = self.instance_set_with_node(node).filter(|&owner| owner != name) {
                 return Err(SceneError::OpFailed(format!(
                     "inst '{name}' would export a node '{node}' already in instance set '{owner}'"
                 )));
             }
+        }
+        // A set may share its prototype's part name (`tree` -> `tree_0`, `tree_1`); only macros conflict.
+        if self.macros.contains_key(&name) {
+            return Err(SceneError::OpFailed(format!(
+                "inst '{name}' has the name of a macro. del(\"{name}\") the macro first, or pick another name="
+            )));
+        }
+        if let Some(owner) = self.instance_set_with_node(&name).filter(|&owner| owner != name) {
+            return Err(SceneError::OpFailed(format!(
+                "inst '{name}' is a node of instance set '{owner}'. Pick another name="
+            )));
         }
         self.instances.insert(name, entries);
         self.revision += 1;

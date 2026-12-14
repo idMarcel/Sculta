@@ -435,3 +435,158 @@ fn macro_errors_keep_their_source_lines_across_evals() {
     let e = eval(&mut s, "v = demo2()").unwrap_err();
     assert!(e.contains("line 2"), "{e}");
 }
+
+// ---- one namespace for parts, instance sets, instance nodes and macros ----
+
+#[test]
+fn macro_refuses_the_implicit_result_part_name() {
+    let mut s = Scene::new();
+    eval(&mut s, "def result() = 2").unwrap();
+    let e = eval(&mut s, "box(1, 1, 1)").unwrap_err();
+    assert!(e.contains("macro"), "{e}");
+    assert!(s.get_part("result").is_err());
+}
+
+#[test]
+fn macro_and_instance_set_names_conflict_in_both_orders() {
+    let mut s = Scene::new();
+    eval(&mut s, "def p() = 2").unwrap();
+    let e = eval(&mut s, "inst(box(1, 1, 1), at=(0, 0, 0), name=\"p\")").unwrap_err();
+    assert!(e.contains("macro"), "{e}");
+    assert_eq!(s.total_instance_count(), 0);
+
+    let mut s = Scene::new();
+    eval(&mut s, "inst(box(1, 1, 1), at=[(0, 0, 0), (3, 0, 0)], name=\"p\")").unwrap();
+    let e = eval(&mut s, "def p() = 2").unwrap_err();
+    assert!(e.contains("instance set"), "{e}");
+    let e = eval(&mut s, "def p_1() = 2").unwrap_err();
+    assert!(e.contains("instance node"), "{e}");
+    assert!(s.macros().is_empty());
+}
+
+#[test]
+fn multi_node_instance_set_cannot_take_a_part_or_macro_name() {
+    // A set may share its prototype's part name, but a generated node may not be a part.
+    let mut s = Scene::new();
+    eval(&mut s, "p_1 = box(1, 1, 1)").unwrap();
+    let e = eval(&mut s, "inst(box(1, 1, 1), at=[(0, 0, 0), (3, 0, 0)], name=\"p\")").unwrap_err();
+    assert!(e.contains("'p_1'") && e.contains("already a part"), "{e}");
+    assert_eq!(s.total_instance_count(), 0);
+
+    let mut s = Scene::new();
+    eval(&mut s, "def q() = 2").unwrap();
+    let e = eval(&mut s, "inst(box(1, 1, 1), at=[(0, 0, 0), (3, 0, 0)], name=\"q\")").unwrap_err();
+    assert!(e.contains("has the name of a macro"), "{e}");
+}
+
+#[test]
+fn macro_and_variable_names_conflict_in_both_orders() {
+    let mut s = Scene::new();
+    eval(&mut s, "m = 2").unwrap();
+    let e = eval(&mut s, "def m() = 1").unwrap_err();
+    assert!(e.contains("variable"), "{e}");
+    assert_eq!(s.get_scalar("m"), Some(2.0));
+
+    let mut s = Scene::new();
+    eval(&mut s, "def m() = 1").unwrap();
+    let e = eval(&mut s, "m = 2").unwrap_err();
+    assert!(e.contains("is a macro"), "{e}");
+}
+
+#[test]
+fn rollback_restored_macro_blocks_a_same_named_part() {
+    let mut s = Scene::new();
+    eval(&mut s, "def r() = 7\ncheckpoint(\"A\")\ndel(\"r\")").unwrap();
+    assert!(s.macros().is_empty(), "del(\"r\") removed the macro");
+    let e = eval(
+        &mut s,
+        "r = box(1, 1, 1) if rollback(\"A\") else box(2, 2, 2)",
+    )
+    .unwrap_err();
+    assert!(e.contains("macro"), "{e}");
+    assert!(s.get_part("r").is_err());
+    // The failed eval rolls back to its starting state, where the macro was already deleted.
+    assert!(!s.macros().contains_key("r"));
+}
+
+#[test]
+fn del_of_an_instance_set_removes_every_node() {
+    let mut s = Scene::new();
+    eval(&mut s, "inst(box(1, 1, 1), at=[(0, 0, 0), (3, 0, 0), (6, 0, 0)], name=\"peg\")").unwrap();
+    assert_eq!(s.total_instance_count(), 3);
+    eval(&mut s, "del(\"peg\")").unwrap();
+    assert_eq!(s.total_instance_count(), 0);
+    eval(&mut s, "def peg() = 4\nv = peg()").unwrap();
+    assert_eq!(s.get_scalar("v"), Some(4.0));
+}
+
+#[test]
+fn macro_name_longer_than_the_limit_is_refused() {
+    let long = "a".repeat(65);
+    let e = err(&format!("def {long}() = 1"));
+    assert!(e.contains("limit"), "{e}");
+}
+
+#[test]
+fn stored_macro_key_must_match_its_declaration() {
+    use sculta_core::scene::StoredMacro;
+    let stored = |source: &str| StoredMacro {
+        source: source.to_string(),
+        line: 1,
+    };
+    let mut s = Scene::new();
+    assert!(s.set_macro("abs", stored("def _hidden() = 17")).is_err());
+    assert!(s.set_macro("abs", stored("def abs() = 17")).is_ok());
+    assert!(s.set_macro("t", stored("define t() = 23")).is_err());
+    assert!(s.set_macro("t", stored("def t2() = 23")).is_err());
+    assert!(s.macros().get("t").is_none());
+    let long = "a".repeat(8193);
+    assert!(s.set_macro(long.as_str(), stored(&format!("def {long}() = 1"))).is_err());
+    assert_eq!(s.macros().len(), 1);
+}
+
+#[test]
+fn stored_macro_must_be_one_statement() {
+    use sculta_core::scene::StoredMacro;
+    let stored = |source: &str| StoredMacro {
+        source: source.to_string(),
+        line: 1,
+    };
+    let mut s = Scene::new();
+    assert!(s.set_macro("f", stored("def f() = 2;r = 1")).is_err());
+    assert!(s.set_macro("f", stored("def f() = 2\nr = 1")).is_err());
+    assert!(s.set_macro("f", stored("def f() = (2 +\\\n 1)")).is_ok());
+    assert!(s.set_macro("g", stored("def g() = 'a;b'")).is_ok());
+    assert!(s.macros().contains_key("f") && s.macros().contains_key("g"));
+}
+
+#[test]
+fn stored_macro_with_trailing_statement_fails_to_load() {
+    use sculta_core::scene::StoredMacro;
+    let mut s = Scene::new();
+    s.set_macro(
+        "f",
+        StoredMacro {
+            source: "def f() = 2 r = 1".to_string(),
+            line: 1,
+        },
+    )
+    .unwrap();
+    let e = eval(&mut s, "v = f()").unwrap_err();
+    assert!(e.contains("macro 'f'"), "{e}");
+}
+
+#[test]
+fn scene_api_refuses_names_held_by_parts_or_variables() {
+    use sculta_core::scene::StoredMacro;
+    let mut s = Scene::new();
+    eval(&mut s, "p = box(1, 1, 1)").unwrap();
+    s.set_scalar("m", 2.0);
+    let stored = |name: &str| StoredMacro {
+        source: format!("def {name}() = 1"),
+        line: 1,
+    };
+    assert!(s.set_macro("p", stored("p")).is_err());
+    assert!(s.set_macro("m", stored("m")).is_err());
+    assert!(s.macros().is_empty());
+}
