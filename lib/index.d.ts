@@ -140,7 +140,11 @@ export interface ScultaObservation {
 }
 
 export interface LoadScultaOptions {
-  /** Create a fresh WebAssembly.Instance instead of reusing the cached engine. */
+  /**
+   * Create a fresh WebAssembly.Instance instead of reusing the cached engine.
+   * Raw WebAssembly.Instance inputs are rejected; pass the original Module,
+   * bytes, Response, or URL to request an isolated instance.
+   */
   fresh?: boolean;
 }
 

@@ -282,7 +282,7 @@ section(flange, 0.0)
   }
 
   const rawInstance = new WebAssembly.Instance(wasmModule, {});
-  const instEngine = await loadSculta(rawInstance, { fresh: true });
+  const instEngine = await loadSculta(rawInstance);
   const is = instEngine.createSession();
   assert.equal(is.eval("a = cyl(0.5, 2)", { strict: true }).ok, true);
   is.free();
