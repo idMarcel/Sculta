@@ -980,7 +980,10 @@ pub(crate) fn read_glb_geometry(
                 return Err("GLB POSITION buffer slice out of bounds".into());
             }
             if pos_count > MAX_IMPORT_FACES * 3 {
-                return Err(format!("GLB POSITION vertex count ({pos_count}) exceeds budget"));
+                return Err(format!(
+                    "GLB exceeds max face budget ({MAX_IMPORT_FACES} faces): POSITION vertex count ({pos_count}) exceeds {} (3 vertices per triangle)",
+                    MAX_IMPORT_FACES * 3
+                ));
             }
 
             if separate_parts {
