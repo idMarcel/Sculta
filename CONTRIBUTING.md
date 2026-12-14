@@ -34,3 +34,12 @@ Optional crates (excluded from `default-members`): `cargo build --release -p scu
 - **Bug fix or small improvement?** Just open a PR with a test covering the change.
 - **Big new feature, op, or addon crate?** Open a quick GitHub Issue first so we agree on the shape before you spend time building it.
 - License: `GPL-3.0-or-later` ([`LICENSE`](LICENSE)).
+
+## Versioning
+
+`main` carries the next pre-release version (currently `0.4.7-dev`), never the last released
+number: right after cutting `vX.Y.Z`, bump the workspace `version` in `Cargo.toml` and the
+`version` in `package.json` to `X.(Y+1)-dev` in the same commit. That way `--version`, MCP
+`serverInfo`, and the `generator` / `extras.sculta_version` GLB stamps of any build from `main`
+say "not a release", and `main` can never share a version number with what is on npm or in
+GitHub Releases (#456). Cutting a release bumps both files to the exact `X.Y.Z` being tagged.
