@@ -1,6 +1,26 @@
 use sculta_core::import::read_stl_bytes;
 
 #[test]
+fn export_binary_stl_normals_match_each_triangle_of_nonplanar_quads() {
+    use sculta_core::math::Vec3;
+    let cube = sculta_core::primitives::make_box(1., 1., 1., 1);
+    let rounded = sculta_core::ops::subsurf_catmull_clark(&cube, 1, 2);
+    let bytes = sculta_core::export::write_stl_binary_bytes(&rounded).unwrap();
+    let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+    assert_eq!(count, 48);
+    assert_eq!(bytes.len(), 84 + count * 50);
+    for facet in bytes[84..].chunks_exact(50) {
+        let [normal, a, b, c] = [0, 12, 24, 36].map(|start| {
+            Vec3::from_array([start, start + 4, start + 8].map(|i| {
+                f64::from(f32::from_le_bytes(facet[i..i + 4].try_into().unwrap()))
+            }))
+        });
+        let expected = (b - a).cross(c - a).normalized();
+        assert!((normal - expected).len() < 1e-6, "{normal:?} vs {expected:?}");
+    }
+}
+
+#[test]
 fn ascii_stl_does_not_join_vertices_across_facets() {
     let input = b"solid demo\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nendloop\nendfacet\nfacet normal 0 0 1\nouter loop\nvertex 0 1 0\nendloop\nendfacet\nendsolid demo";
     assert_eq!(

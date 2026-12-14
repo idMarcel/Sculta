@@ -1838,33 +1838,33 @@ pub fn write_obj(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
 }
 
 pub fn write_stl_binary_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
-    type StlTri = ([f32; 3], [f32; 3], [f32; 3], [f32; 3]);
-    let mut tris: Vec<StlTri> = Vec::new();
-    for fi in 0..mesh.faces.len() {
-        let n = mesh.face_normal(fi).to_f32_array();
-        for [a, b, c] in mesh.triangulate_face(fi) {
-            tris.push((
-                n,
-                mesh.verts[a].to_f32_array(),
-                mesh.verts[b].to_f32_array(),
-                mesh.verts[c].to_f32_array(),
-            ));
-        }
-    }
-    let mut out = Vec::with_capacity(84 + tris.len() * 50);
-    let mut header = [0u8; 80];
+    // Reserve the polygon triangulation bound. Degenerate faces may emit fewer facets.
+    let max_tris: usize = mesh.faces.iter().map(|f| f.verts.len().saturating_sub(2)).sum();
+    let capacity = max_tris.checked_mul(50).and_then(|n| n.checked_add(84)).ok_or("STL too large")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity).map_err(|e| format!("reserve STL: {e}"))?;
+    out.resize(84, 0);
     let msg = b"sculta-core 0.4 binary STL";
-    header[..msg.len()].copy_from_slice(msg);
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&(tris.len() as u32).to_le_bytes());
-    for (n, a, b, c) in tris {
-        for v in [n, a, b, c] {
-            for x in v {
-                out.extend_from_slice(&x.to_le_bytes());
+    out[..msg.len()].copy_from_slice(msg);
+    for fi in 0..mesh.faces.len() {
+        for tri in mesh.triangulate_face(fi) {
+            // A nonplanar polygon can have different normals for each facet.
+            // Use the actual stored positions, doing the cross product in f64.
+            let vertices = tri.map(|i| mesh.verts[i].to_f32_array());
+            let [a, b, c] = vertices.map(|v| Vec3::from_array(v.map(f64::from)));
+            let cross = (b - a).cross(c - a);
+            let len = cross.len();
+            let normal = if len > 0.0 { cross / len } else { Vec3::ZERO };
+            for v in [normal.to_f32_array(), vertices[0], vertices[1], vertices[2]] {
+                for x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
             }
+            out.extend_from_slice(&0u16.to_le_bytes());
         }
-        out.extend_from_slice(&0u16.to_le_bytes());
     }
+    let count = u32::try_from((out.len() - 84) / 50).map_err(|_| "too many STL triangles")?;
+    out[80..84].copy_from_slice(&count.to_le_bytes());
     Ok(out)
 }
 
