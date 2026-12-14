@@ -1,5 +1,6 @@
 //! Automatic post-operation topological & geometric invariant checker.
 
+use crate::features::WallThicknessReport;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
@@ -580,8 +581,15 @@ fn default_sheet_aspect_max() -> f64 {
 /// Configuration for deterministic Layer A craftsmanship lint (`sculta lint` / `--critique`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct LintOptions {
-    /// Minimum `(2 * vol / area) / bbox_diag` ratio before flagging paper-thin walls (default `0.005`).
+    /// Minimum inward-ray `wall_p01 / bbox_diag` ratio before flagging paper-thin walls
+    /// (default `0.005`). Falls back to the `(2 * vol / area) / bbox_diag` proxy when no
+    /// wall measurement is available.
     pub wall_proxy_min: f64,
+    /// Absolute inward-ray `wall_p01` floor in model units (default `None`). Catches thin
+    /// plates, tubes and hidden thin features that a scale-relative ratio misses; for
+    /// `units("mm")` scripts a value like `0.4` means 0.4 mm.
+    #[serde(default)]
+    pub min_wall: Option<f64>,
     /// Maximum `max_dim / min_dim` ratio for 1D rods/needles (`mid_dim < 3 * min_dim`, default `45.0`).
     pub aspect_max: f64,
     /// Maximum `max_dim / min_dim` ratio for 2D flat sheets/panels/PCBs (`mid_dim >= 3 * min_dim`, default `200.0`).
@@ -613,6 +621,7 @@ impl LintOptions {
             LintProfile::General => Self::default(),
             LintProfile::Mechanical => Self {
                 wall_proxy_min: 0.005,
+                min_wall: None,
                 aspect_max: 25.0,
                 sheet_aspect_max: 100.0,
                 degen_ratio_max: 0.005,
@@ -624,6 +633,7 @@ impl LintOptions {
             },
             LintProfile::Print => Self {
                 wall_proxy_min: 0.01,
+                min_wall: None,
                 aspect_max: 20.0,
                 sheet_aspect_max: 80.0,
                 degen_ratio_max: 0.005,
@@ -641,6 +651,7 @@ impl Default for LintOptions {
     fn default() -> Self {
         Self {
             wall_proxy_min: 0.005,
+            min_wall: None,
             aspect_max: 45.0,
             sheet_aspect_max: default_sheet_aspect_max(),
             degen_ratio_max: 0.005,
@@ -738,16 +749,20 @@ pub fn lint_part_invariants(
     opts: LintOptions,
     out: &mut Vec<LintFinding>,
 ) {
-    lint_part(name, inv, 1, || 0, total_parts, opts, out);
+    lint_part(name, inv, 1, || 0, || None, total_parts, opts, out);
 }
 
 /// [`lint_part_invariants`], where `sealed_cavities` of `inv.components` are the inner boundary
 /// of a void sealed inside the part's own material and so are not floating shells.
+///
+/// `wall_thickness` is called at most once, and only when a per-part check needs the
+/// opposite-wall measurement; pass `|| None` when it is unavailable.
 pub(crate) fn lint_part(
     name: &str,
     inv: &MeshInvariants,
     placement_count: usize,
     sealed_cavities: impl FnOnce() -> usize,
+    wall_thickness: impl FnOnce() -> Option<WallThicknessReport>,
     total_parts: usize,
     opts: LintOptions,
     out: &mut Vec<LintFinding>,
@@ -807,15 +822,37 @@ pub(crate) fn lint_part(
     let diag = (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt();
     if diag > 1e-12 && inv.surface_area > 1e-18 {
         let wall_proxy = (2.0 * inv.volume / inv.surface_area) / diag;
-        if wall_proxy < opts.wall_proxy_min {
+        let wall = wall_thickness();
+        let p01 = wall
+            .as_ref()
+            .map(|w| w.p01)
+            .filter(|p| p.is_finite() && *p > 0.0);
+        let relative_thin = match p01 {
+            Some(p) => p / diag < opts.wall_proxy_min,
+            None => wall_proxy < opts.wall_proxy_min,
+        };
+        let absolute_thin = match (opts.min_wall, p01) {
+            (Some(limit), Some(p)) => p < limit,
+            _ => false,
+        };
+        if relative_thin || absolute_thin {
+            let detail = match p01 {
+                Some(p) if absolute_thin => format!(
+                    "wall_p01={p:.4} < min_wall {:.4}",
+                    opts.min_wall.unwrap_or_default()
+                ),
+                Some(p) => format!(
+                    "wall_p01={p:.4} (ratio {:.4} < {:.4})",
+                    p / diag,
+                    opts.wall_proxy_min
+                ),
+                None => format!("wall_proxy={wall_proxy:.4} < {:.4}", opts.wall_proxy_min),
+            };
             out.push(LintFinding {
                 severity: LintSeverity::Warn,
                 code: "THIN_WALL".into(),
                 part: name.into(),
-                message: format!(
-                    "paper-thin geometry (wall_proxy={wall_proxy:.4} < {:.4})",
-                    opts.wall_proxy_min
-                ),
+                message: format!("paper-thin geometry ({detail})"),
             });
         }
     }

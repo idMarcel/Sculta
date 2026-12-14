@@ -9,7 +9,9 @@ use crate::boolean::{
 use crate::export_opts::{
     export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named, ExportSettings, GlbOptions,
 };
-use crate::features::{extract_features, MeshFeatures};
+use crate::features::{
+    extract_features, measure_wall_thickness, MeshFeatures, WallThicknessReport,
+};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
@@ -54,6 +56,7 @@ struct CachedPart {
     self_ix: OnceLock<OverlapCheck>,
     sealed_cavities: OnceLock<usize>,
     features: OnceLock<MeshFeatures>,
+    wall: OnceLock<Option<WallThicknessReport>>,
     bad_edges: OnceLock<Option<String>>,
 }
 
@@ -81,12 +84,26 @@ impl CachedPart {
             self_ix: self_ix_cell,
             sealed_cavities: OnceLock::new(),
             features: OnceLock::new(),
+            wall: OnceLock::new(),
             bad_edges: OnceLock::new(),
         }
     }
 
     fn features(&self) -> &MeshFeatures {
-        self.features.get_or_init(|| extract_features(&self.mesh))
+        let features = self.features.get_or_init(|| extract_features(&self.mesh));
+        let _ = self.wall.set(features.wall_thickness.clone());
+        features
+    }
+
+    /// Opposite-wall thickness, reusing the cached feature sheet when it already exists and
+    /// otherwise running only the bounded inward-ray pass (no plane/cylinder clustering).
+    fn wall_thickness(&self) -> Option<WallThicknessReport> {
+        if let Some(features) = self.features.get() {
+            return features.wall_thickness.clone();
+        }
+        self.wall
+            .get_or_init(|| measure_wall_thickness(&self.mesh))
+            .clone()
     }
 
     fn overlap_check(&self) -> OverlapCheck {
@@ -2556,6 +2573,7 @@ impl Scene {
                 &entry.inv,
                 entry.mesh.placement_count,
                 || entry.sealed_cavities(),
+                || entry.wall_thickness(),
                 total_objs,
                 opts,
                 &mut findings,
@@ -2592,6 +2610,7 @@ impl Scene {
                     &inv,
                     first.mesh.placement_count,
                     cavities,
+                    || measure_wall_thickness(&first.mesh),
                     total_objs,
                     opts,
                     &mut findings,

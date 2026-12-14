@@ -25,7 +25,7 @@ fn write_stdout_line(line: &str) -> bool {
     }
 }
 
-const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
+const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--min-wall LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
 const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso]";
 
 fn command_usage(cmd: &str) -> Option<String> {
@@ -73,6 +73,8 @@ fn print_help() {
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
            --contact-tolerance L Absolute NEAR_GAP window in model units\n\
                                  (default: {general_gap:e} * each pair's bounding-box diagonal, {mechanical_gap:e} with --profile mechanical|print)\n\
+           --min-wall LEN        Absolute THIN_WALL floor in model units (default: off; e.g. 0.4 for a\n\
+                                 0.4 mm wall on a units(\"mm\") script)\n\
            --report-disjoint     Also list DISJOINT pairs in the contact graph\n\
            --json                Emit machine-readable JSON observation to stdout\n\
            --pivot MODE          glTF node origin for every part: origin|center|base (default: origin)\n\
@@ -350,6 +352,7 @@ fn main() {
     let mut lint_profile = LintProfile::General;
     let mut include_raw_box = false;
     let mut contact_tolerance: Option<f64> = None;
+    let mut min_wall: Option<f64> = None;
     let mut report_disjoint = false;
     let mut as_json = false;
     let mut export_scene = false;
@@ -526,6 +529,23 @@ fn main() {
                 report_disjoint = true;
                 i += 1;
             }
+            "--min-wall" => {
+                if option_value(&args, i).is_none() {
+                    eprintln!("ERR: --min-wall requires a length in model units");
+                    process::exit(2);
+                }
+                match args[i + 1].parse::<f64>() {
+                    Ok(t) if t.is_finite() && t > 0.0 => min_wall = Some(t),
+                    _ => {
+                        eprintln!(
+                            "ERR: --min-wall must be a positive finite length (got '{}')",
+                            args[i + 1]
+                        );
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--json" => {
                 as_json = true;
                 i += 1;
@@ -695,6 +715,7 @@ fn main() {
                 let mut opts = LintOptions::for_profile(lint_profile);
                 opts.include_raw_box = include_raw_box;
                 opts.contact_tolerance = contact_tolerance;
+                opts.min_wall = min_wall;
                 opts.report_disjoint = report_disjoint;
                 Some(scene.lint(opts))
             } else {

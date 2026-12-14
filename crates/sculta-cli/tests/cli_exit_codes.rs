@@ -243,6 +243,24 @@ fn help_gives_the_contact_tolerance_default_each_lint_profile_uses() {
 }
 
 #[test]
+fn min_wall_flag_accepts_a_positive_length_and_rejects_bad_values() {
+    let script = "units(\"mm\")\nplate = box(20, 20, 0.2)\n";
+    let (code, stdout, stderr) = run_sculta(&["lint", "-"], script);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(!stdout.contains("THIN_WALL"), "{stdout}");
+
+    let (code, stdout, stderr) = run_sculta(&["lint", "--min-wall", "0.25", "-"], script);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("THIN_WALL"), "{stdout}");
+
+    for bad in ["0", "-1", "nan", "abc"] {
+        let (code, _, stderr) = run_sculta(&["lint", "--min-wall", bad, "-"], script);
+        assert_eq!(code, 2, "--min-wall {bad}: stderr={stderr}");
+        assert!(stderr.contains("--min-wall"), "{stderr}");
+    }
+}
+
+#[test]
 fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     let dir = std::env::temp_dir().join(format!("sculta_render_draw_ext_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

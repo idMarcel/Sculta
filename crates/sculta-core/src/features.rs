@@ -1316,6 +1316,99 @@ fn estimate_wall_thickness(
     })
 }
 
+/// Per-face data shared by the full feature compiler and the wall-thickness-only pass.
+struct FaceFacts {
+    bbox: Aabb,
+    diag: f64,
+    face_valid: Vec<bool>,
+    face_n: Vec<Vec3>,
+    face_a: Vec<f64>,
+    face_c: Vec<Vec3>,
+    total_area: f64,
+}
+
+fn face_facts(mesh: &PolyMesh) -> Option<FaceFacts> {
+    if mesh.verts.is_empty() || mesh.faces.is_empty() {
+        return None;
+    }
+
+    let nv = mesh.verts.len();
+    let nf = mesh.faces.len();
+    let face_valid: Vec<bool> = mesh
+        .faces
+        .iter()
+        .map(|f| f.verts.len() >= 3 && f.verts.iter().all(|&vi| vi < nv && mesh.verts[vi].is_finite()))
+        .collect();
+
+    let mut bbox = Aabb::empty();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if !face_valid[fi] {
+            continue;
+        }
+        for &vi in &f.verts {
+            bbox.include(mesh.verts[vi]);
+        }
+    }
+    if !bbox.is_valid() || !bbox.min.is_finite() || !bbox.max.is_finite() {
+        return None;
+    }
+
+    let diag = bbox.size().len();
+    if !diag.is_finite() || diag <= 1e-12 {
+        return None;
+    }
+
+    let face_n: Vec<Vec3> = (0..nf)
+        .map(|fi| if face_valid[fi] { mesh.face_normal(fi) } else { Vec3::ZERO })
+        .collect();
+    let face_a: Vec<f64> = (0..nf)
+        .map(|fi| if face_valid[fi] { mesh.face_area(fi) } else { 0.0 })
+        .collect();
+    let face_c: Vec<Vec3> = (0..nf)
+        .map(|fi| if face_valid[fi] { mesh.face_centroid(fi) } else { Vec3::ZERO })
+        .collect();
+    let total_area: f64 = face_a.iter().filter(|a| a.is_finite()).sum();
+
+    Some(FaceFacts {
+        bbox,
+        diag,
+        face_valid,
+        face_n,
+        face_a,
+        face_c,
+        total_area,
+    })
+}
+
+/// Opposite-wall thickness only (`min` / `p01` / `median`), without compiling planes,
+/// cylinders or symmetry. Used by lint when a part has no cached feature sheet yet.
+pub fn measure_wall_thickness(mesh: &PolyMesh) -> Option<WallThicknessReport> {
+    let facts = face_facts(mesh)?;
+    let surface_c: Vec<Vec3> = (0..mesh.faces.len())
+        .map(|fi| {
+            if facts.face_valid[fi] && mesh.faces[fi].verts.len() > 3 {
+                face_surface_point(
+                    mesh,
+                    fi,
+                    facts.face_c[fi],
+                    (facts.diag * 1e-9).max(1e-12),
+                )
+            } else {
+                facts.face_c[fi]
+            }
+        })
+        .collect();
+    estimate_wall_thickness(
+        mesh,
+        &facts.face_valid,
+        &facts.face_n,
+        &facts.face_a,
+        &surface_c,
+        facts.total_area,
+        facts.diag,
+    )
+}
+
 /// Compile compact, deterministic geometric facts from `mesh`.
 pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
     let empty = || MeshFeatures {
@@ -1330,47 +1423,19 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
         cylinders: Vec::new(),
     };
 
-    if mesh.verts.is_empty() || mesh.faces.is_empty() {
+    let Some(facts) = face_facts(mesh) else {
         return empty();
-    }
-
-    let nv = mesh.verts.len();
-    let nf = mesh.faces.len();
-    let face_valid: Vec<bool> = mesh
-        .faces
-        .iter()
-        .map(|f| f.verts.len() >= 3 && f.verts.iter().all(|&vi| vi < nv && mesh.verts[vi].is_finite()))
-        .collect();
-
-    let mut bb = Aabb::empty();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        if !face_valid[fi] {
-            continue;
-        }
-        for &vi in &f.verts {
-            bb.include(mesh.verts[vi]);
-        }
-    }
-    if !bb.is_valid() || !bb.min.is_finite() || !bb.max.is_finite() {
-        return empty();
-    }
-
+    };
+    let FaceFacts {
+        bbox: bb,
+        diag,
+        face_valid,
+        face_n,
+        face_a,
+        face_c,
+        total_area,
+    } = facts;
     let size = bb.size();
-    let diag = size.len();
-    if !diag.is_finite() || diag <= 1e-12 {
-        return empty();
-    }
-
-    let face_n: Vec<Vec3> = (0..nf)
-        .map(|fi| if face_valid[fi] { mesh.face_normal(fi) } else { Vec3::ZERO })
-        .collect();
-    let face_a: Vec<f64> = (0..nf)
-        .map(|fi| if face_valid[fi] { mesh.face_area(fi) } else { 0.0 })
-        .collect();
-    let face_c: Vec<Vec3> = (0..nf)
-        .map(|fi| if face_valid[fi] { mesh.face_centroid(fi) } else { Vec3::ZERO })
-        .collect();
-    let total_area: f64 = face_a.iter().filter(|a| a.is_finite()).sum();
 
     let face_adj = build_face_adjacency(mesh, &face_valid);
     let (patches, patch_of_face) = segment_coplanar_patches(mesh, &face_n, &face_a, &face_c, &face_adj, diag);
@@ -1408,7 +1473,7 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
     });
     planes.truncate(16);
 
-    let surface_c: Vec<Vec3> = (0..nf)
+    let surface_c: Vec<Vec3> = (0..mesh.faces.len())
         .map(|fi| {
             if face_valid[fi] && mesh.faces[fi].verts.len() > 3 {
                 face_surface_point(mesh, fi, face_c[fi], (diag * 1e-9).max(1e-12))

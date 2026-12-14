@@ -32,6 +32,7 @@ Run `sculta spec` for the language reference.
 | `--strict` | Enabled | Yes | Yes | Enforce watertightness, zero non-manifold edges, finite vertices, and non-degenerate volume. |
 | `--no-strict` | Disabled | Yes | Yes | Disable strict invariant rejection and exit code `3`. |
 | `--critique` | Disabled | Yes | Yes | Append deterministic craftsmanship lint & assembly contact diagnostics. |
+| `--min-wall <len>` | None | Yes | Yes | Absolute `THIN_WALL` floor in model units: flag a part whose measured 1st-percentile wall thickness is below this, even when it is thick relative to its bounding box. Useful for `units("mm")` scripts (for example `0.4`). |
 | `--json` | Disabled | Yes | Yes | Print full `Observation` JSON to stdout instead of compact text. |
 | `--pivot <origin\|center\|base>` | `origin` | Yes | Yes | Default glTF node origin for every part (`.glb`/`.blend`): geometry is written relative to the pivot and the node is translated to it, so world placement is unchanged. `base` is the bottom centre engines expect. A script `pivot(...)` statement or `part \| pivot(...)` overrides it. Part pivots disable mesh deduplication. [Group origins](language-and-formats.md#group-origins-in-scene-glbs) are independent. |
 | `--smooth <deg>` | `35` | Yes | Yes | Auto-smooth angle for parts that never call `smooth()` / `flat()` (`0` = flat). A script `smooth(...)` / `flat()` statement overrides it. |
@@ -90,7 +91,7 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | `INVALID_SOLID` | warn | The part is open or non-manifold, has inconsistent winding or non-finite vertices, or has negligible volume. Lint skips the other per-part checks. |
 | `FLOATING_SHELL` | warn | A part has more disconnected bodies than expected. Lint allows one body per placement, including copies in linear and radial patterns with `union=false`. It excludes sealed cavities and exempts parts made entirely of `text3d`. |
 | `DEGENERATE_FACES` | warn | More than 0.5% of the part's faces are slivers (all profiles). |
-| `THIN_WALL` | warn | The wall thickness estimate `2 * volume / area` is under 0.5% / 0.5% / 1% of the bounding box diagonal. |
+| `THIN_WALL` | warn | The 1st-percentile opposite-wall thickness from inward rays is under 0.5% / 0.5% / 1% of the bounding box diagonal, or under `--min-wall LEN` when given. Falls back to the `2 * volume / area` estimate when rays cannot be measured. |
 | `EXTREME_ASPECT` | warn | The longest bounding box side divided by the shortest exceeds 45 / 25 / 20. For sheets (middle side at least 3 times the shortest), the limits are 200 / 100 / 80. |
 | `RAW_BOX` | info | With `--raw-box`, the only object has 8 vertices and 6 faces. |
 | `OVERLAPPING_SHELLS` | warn | Shells of one valid part, or of an instance prototype, pass through each other. |

@@ -458,6 +458,51 @@ fn dag_provenance_profiles_and_text3d_zero_false_positives() {
 }
 
 #[test]
+fn thin_wall_uses_local_measurement_and_an_optional_absolute_floor() {
+    // A 0.2 mm plate on a 20 mm part is thick relative to its own diagonal, so the
+    // scale-relative rule stays quiet...
+    let plate = eval_clean_scene("units(\"mm\")\nplate = box(20, 20, 0.2)");
+    let relative = plate.lint(LintOptions::default());
+    assert!(
+        !relative.findings.iter().any(|f| f.code == "THIN_WALL"),
+        "{:?}",
+        relative.findings
+    );
+
+    // ...but an absolute floor in model units catches it.
+    let absolute = plate.lint(LintOptions {
+        min_wall: Some(0.25),
+        ..Default::default()
+    });
+    assert!(
+        absolute.findings.iter().any(|f| f.code == "THIN_WALL"),
+        "{:?}",
+        absolute.findings
+    );
+
+    // A thin flange hidden inside a bulky part is invisible to the global volume/area
+    // proxy, but the inward-ray p01 sees it.
+    let bulk_flange = eval_clean_scene(
+        "units(\"mm\")\np = box(10, 10, 10) | add(box(30, 30, 0.1, at=(0, 0, 5)))",
+    );
+    let hidden = bulk_flange.lint(LintOptions::default());
+    assert!(
+        hidden.findings.iter().any(|f| f.code == "THIN_WALL"),
+        "{:?}",
+        hidden.findings
+    );
+
+    // A genuinely thick solid stays clean even with an absolute floor below its walls.
+    let cube = eval_clean_scene("cube = box(10, 10, 10)");
+    assert!(cube
+        .lint(LintOptions {
+            min_wall: Some(1.0),
+            ..Default::default()
+        })
+        .clean);
+}
+
+#[test]
 fn lint_of_an_empty_scene_says_nothing_was_checked() {
     // Scalars only, and a `_` helper only: neither leaves a part or instance to check.
     for code in ["w = 5", "_h = box(1, 1, 1)"] {

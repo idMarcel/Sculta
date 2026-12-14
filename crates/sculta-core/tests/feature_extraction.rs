@@ -1,12 +1,33 @@
 use sculta_core::boolean::BoolOp;
 use sculta_core::export::export_mesh_bytes_with_unit;
-use sculta_core::features::extract_features;
+use sculta_core::features::{extract_features, measure_wall_thickness};
 use sculta_core::import::import_mesh_bytes;
 use sculta_core::math::Vec3;
 use sculta_core::ops::bevel_edges;
 use sculta_core::primitives::{make_box, make_cylinder, make_extrude_2d, make_pipe, make_sphere, make_torus};
 use sculta_core::selector::EdgeSelector;
 use sculta_core::{Scene, Unit};
+
+#[test]
+fn wall_only_pass_matches_the_full_feature_sheet() {
+    for mesh in [
+        make_box(4.0, 2.0, 0.4, 1),
+        make_pipe(1.0, 0.75, 2.0, 32, 1).unwrap(),
+    ] {
+        let full = extract_features(&mesh)
+            .wall_thickness
+            .expect("full feature sheet measures walls");
+        let only = measure_wall_thickness(&mesh).expect("wall-only pass measures walls");
+        assert_eq!(only.samples, full.samples);
+        assert!((only.min - full.min).abs() < 1e-12);
+        assert!((only.p01 - full.p01).abs() < 1e-12);
+        assert!((only.median - full.median).abs() < 1e-12);
+    }
+
+    let plate = make_box(20.0, 20.0, 0.2, 1);
+    let wall = measure_wall_thickness(&plate).expect("plate wall");
+    assert!((wall.p01 - 0.2).abs() < 1e-6, "p01={}", wall.p01);
+}
 
 #[test]
 fn concave_extrusion_detects_only_actual_symmetry() {
