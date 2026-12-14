@@ -566,6 +566,16 @@ section(flange, 0.0)
       assert.equal(warnings.length, scene ? 0 : 1, result.stdout);
       if (!scene) assert.match(warnings[0], /only the last part.*--scene/);
     }
+
+    // A full scene can include a construction helper alongside the finished part.
+    const glb = join(tmp, `helpers-${command}.glb`);
+    const result = spawnSync(process.execPath, [
+      cli, command, "--scene", "--json", "--out", glb, "-o", join(tmp, `helpers-${command}.stl`), "-",
+    ], { input: "raw = box(4,2,0.5)\nfinished = raw | bevel(vertical,0.2,segs=2)\n", encoding: "utf-8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(sceneNodeNames(glb), ["finished", "raw"]);
+    assert.match(result.stderr, /^NOTE: .*consumed helper part\(s\) \[raw\]/);
+    assert.deepEqual(JSON.parse(result.stdout).warnings, [result.stderr.trim().slice("NOTE: ".length)]);
   }
 
   const strictJson = spawnSync(process.execPath, [cli, "eval", "--strict", "--json", "-"], {

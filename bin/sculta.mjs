@@ -288,17 +288,19 @@ async function main() {
     const instMatch = /\binsts=(\d+)/.exec(obs.text ?? "");
     const totalObjs = partCount + (instMatch ? Number.parseInt(instMatch[1], 10) : 0);
     const wroteAny = outPaths.length > 0 || Boolean(renderPath || drawPath);
-    if (!exportScene && wroteAny && totalObjs > 1) {
-      const note = `scene has ${totalObjs} objects, but exported/rendered only the last part because --scene was not set. Pass --scene to export/render all ${totalObjs} objects together.`;
+    const reportExportNote = (note) => {
       process.stderr.write(`NOTE: ${note}\n`);
       // A caller that reads only the JSON on stdout must see it too.
       if (asJson) (obs.warnings ??= []).push(note);
+    };
+    if (!exportScene && wroteAny && totalObjs > 1) {
+      reportExportNote(`scene has ${totalObjs} objects, but exported/rendered only the last part because --scene was not set. Pass --scene to export/render all ${totalObjs} objects together.`);
     }
     if (exportScene && wroteAny) {
       const helpers = session.syncStatus().consumed_helpers;
       if (Array.isArray(helpers) && helpers.length > 0) {
-        process.stderr.write(
-          `NOTE: --scene includes ${helpers.length} consumed helper part(s) [${helpers.join(", ")}]; prefix helpers with '_' or call del() to omit them from multi-part exports.\n`
+        reportExportNote(
+          `--scene includes ${helpers.length} consumed helper part(s) [${helpers.join(", ")}]; prefix helpers with '_' or call del() to omit them from multi-part exports.`
         );
       }
     }

@@ -83,6 +83,26 @@ fn issue_84_strict_invariant_failure_exits_with_code_3() {
 }
 
 #[test]
+fn scene_export_reports_consumed_helpers_once_in_json_and_stderr() {
+    let glb = std::env::temp_dir().join(format!("sculta_helpers_{}.glb", std::process::id()));
+    let stl = glb.with_extension("stl");
+    let src = "raw = box(4,2,0.5)\nfinished = raw | bevel(vertical,0.2,segs=2)\n";
+    for cmd in ["eval", "lint"] {
+        let (code, stdout, stderr) = run_sculta(
+            &[cmd, "--scene", "--json", "--out", glb.to_str().unwrap(), "-o", stl.to_str().unwrap(), "-"],
+            src,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        std::fs::remove_file(&glb).expect("remove GLB");
+        std::fs::remove_file(&stl).expect("remove STL");
+        let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+        let note = stderr.trim().strip_prefix("NOTE: ").expect("scene export note");
+        assert!(note.contains("consumed helper part(s) [raw]"), "{stderr}");
+        assert_eq!(json["warnings"], serde_json::json!([note]));
+    }
+}
+
+#[test]
 fn output_write_errors_preserve_earlier_files_and_use_the_requested_format() {
     let dir = std::env::temp_dir().join(format!("sculta_output_errors_{}", std::process::id()));
     std::fs::create_dir(&dir).expect("create test directory");
