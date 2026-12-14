@@ -142,6 +142,16 @@ impl ContactMesh<'_> {
     }
 }
 
+/// A persisted `Sculta-Pipe` macro (`def name(...) = ...`). Stored as canonical source text so
+/// `sculta-core` never depends on the language crate; `sculta-lang` re-parses it on each eval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMacro {
+    /// Canonical `def name(params) = body` statement text.
+    pub source: String,
+    /// Source line of the `def` keyword, so re-parsed errors keep pointing at the original script.
+    pub line: usize,
+}
+
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     boolean_approximate: bool,
@@ -151,6 +161,7 @@ struct SceneSnapshot {
     group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
+    macros: BTreeMap<String, StoredMacro>,
     consumed_operands: BTreeSet<String>,
     part_order: Vec<String>,
     op_counter: u32,
@@ -198,6 +209,7 @@ pub struct Scene {
     group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
+    macros: BTreeMap<String, StoredMacro>,
     consumed_operands: BTreeSet<String>,
     /// Live part names in assignment order, newest last.
     part_order: Vec<String>,
@@ -250,6 +262,7 @@ impl Scene {
             group_frames: Arc::default(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
+            macros: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
             part_order: Vec::new(),
             history: Box::new(SceneHistory::default()),
@@ -366,6 +379,21 @@ impl Scene {
     /// Borrow all persisted scalar variables on the scene.
     pub fn scalars(&self) -> &BTreeMap<String, f64> {
         &self.scalars
+    }
+
+    /// Persist a macro definition (participates in checkpoints, rollbacks, and undo like scalars).
+    pub fn set_macro(&mut self, name: impl Into<String>, stored: StoredMacro) {
+        self.macros.insert(name.into(), stored);
+    }
+
+    /// Remove a persisted macro. Returns true when one was removed.
+    pub fn remove_macro(&mut self, name: &str) -> bool {
+        self.macros.remove(name).is_some()
+    }
+
+    /// Borrow all persisted macro definitions on the scene.
+    pub fn macros(&self) -> &BTreeMap<String, StoredMacro> {
+        &self.macros
     }
 
     /// Remove all persisted scalar variables from the scene.
@@ -1173,6 +1201,7 @@ impl Scene {
             group_frames: Arc::clone(&self.group_frames),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
+            macros: self.macros.clone(),
             consumed_operands: self.consumed_operands.clone(),
             part_order: self.part_order.clone(),
             op_counter: self.op_counter,
@@ -1190,6 +1219,7 @@ impl Scene {
         self.group_frames = snap.group_frames;
         self.instances = snap.instances;
         self.scalars = snap.scalars;
+        self.macros = snap.macros;
         self.consumed_operands = snap.consumed_operands;
         self.part_order = snap.part_order;
         self.op_counter = snap.op_counter;
@@ -1234,7 +1264,8 @@ impl Scene {
         let settings_changed = self.unit != baseline.unit || self.export_settings != baseline.export_settings;
         let edits = self.revision - tx.pre_revision > popped as u64
             || settings_changed
-            || self.scalars != baseline.scalars;
+            || self.scalars != baseline.scalars
+            || self.macros != baseline.macros;
 
         if self.revision > tx.pre_revision || settings_changed {
             self.revision = tx.pre_revision + 1;
