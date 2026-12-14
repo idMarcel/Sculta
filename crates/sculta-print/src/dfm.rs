@@ -1,7 +1,8 @@
-//! Pure-Rust Design for Manufacturing (DFM) audit covering 9 physical printability
+//! Pure-Rust Design for Manufacturing (DFM) audit covering 11 physical printability
 //! checks with per-face severity classification (`FaceSeverity`).
 
 use crate::bvh::TriBvh;
+use crate::cavities::{self, CavityKind};
 use crate::profiles::{MaterialProfile, PrinterProfile, Tech};
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::mesh::{edge_key, EdgeAdjacency};
@@ -287,6 +288,8 @@ pub fn audit_mesh(
             "bed_adhesion",
             "clearance",
             "material_and_swaps",
+            "suction_cups",
+            "trapped_cavities",
         ] {
             checks.insert(key.into(), DfmCheckStatus::Skipped);
         }
@@ -1800,6 +1803,138 @@ pub fn audit_mesh(
     }
     checks.insert("material_and_swaps".into(), mat_status);
 
+    // -------------------------------------------------------------------------
+    // Check 10: SLA Suction Cups & Trapped Cavities
+    // -------------------------------------------------------------------------
+    if printer.tech == Tech::Fdm {
+        checks.insert("suction_cups".into(), DfmCheckStatus::Skipped);
+        checks.insert("trapped_cavities".into(), DfmCheckStatus::Skipped);
+    } else {
+        let drain_hole_mm = if printer.tech == Tech::Msla {
+            cavities::MSLA_DRAIN_HOLE_MM
+        } else {
+            cavities::SLS_DRAIN_HOLE_MM
+        };
+        let hole_area_mm2 = std::f64::consts::PI * 0.25 * drain_hole_mm * drain_hole_mm;
+        let tech_name = if printer.tech == Tech::Msla { "MSLA" } else { "SLS" };
+        let scan = cavities::scan_cavities(mesh, layer_h, options.slice_step_mm);
+        let mut suction_status = if printer.tech == Tech::Msla {
+            DfmCheckStatus::Pass
+        } else {
+            DfmCheckStatus::Skipped
+        };
+        let mut trapped_status = DfmCheckStatus::Pass;
+
+        for cav in &scan.cavities {
+            let is_suction = cav.kind == CavityKind::SuctionCup;
+            if is_suction && printer.tech != Tech::Msla {
+                continue; // a powder bed pulls no vacuum
+            }
+            let sized = cav.sized_vent_count(drain_hole_mm);
+            if sized >= cavities::REQUIRED_DRAIN_HOLES {
+                continue;
+            }
+            let severity = if cav.unsized_openings > 0 {
+                FaceSeverity::Warning
+            } else if cav.max_area_mm2 >= hole_area_mm2 {
+                FaceSeverity::Critical
+            } else {
+                FaceSeverity::Warning
+            };
+            let new_status = if severity == FaceSeverity::Critical {
+                DfmCheckStatus::Fail
+            } else {
+                DfmCheckStatus::Warn
+            };
+            let target = if is_suction {
+                &mut suction_status
+            } else {
+                &mut trapped_status
+            };
+            if new_status == DfmCheckStatus::Fail || *target == DfmCheckStatus::Pass {
+                *target = new_status;
+            }
+            let detail = if cav.unsized_openings > 0 {
+                format!(
+                    "{} lateral opening(s) could not be measured",
+                    cav.unsized_openings
+                )
+            } else if cav.vent_diameters_mm.is_empty() {
+                if is_suction {
+                    "no vent above the cavity".to_string()
+                } else {
+                    "no opening reaches the outside".to_string()
+                }
+            } else {
+                let vents: Vec<String> = cav
+                    .vent_diameters_mm
+                    .iter()
+                    .map(|d| format!("{:.1}", d))
+                    .collect();
+                format!(
+                    "{} vent(s) of {} mm",
+                    cav.vent_diameters_mm.len(),
+                    vents.join(", ")
+                )
+            };
+            issues.push(DfmIssue {
+                check: if is_suction {
+                    "suction_cups"
+                } else {
+                    "trapped_cavities"
+                }
+                .into(),
+                severity,
+                message: format!(
+                    "{} at z={:.2}..{:.2} mm (volume {:.1} mm^3, cross-section {:.1} mm^2): {}; needs >= {} hole(s) of >= {:.1} mm ({})",
+                    if is_suction { "suction cup" } else { "trapped cavity" },
+                    cav.z_min_mm,
+                    cav.z_max_mm,
+                    cav.volume_mm3,
+                    cav.max_area_mm2,
+                    detail,
+                    cavities::REQUIRED_DRAIN_HOLES,
+                    drain_hole_mm,
+                    tech_name
+                ),
+                count: 1,
+                affected_faces: cav.face_indices.clone(),
+                location_mm: Some(cav.location_mm),
+                measured_value: Some(sized as f64),
+                threshold_value: Some(cavities::REQUIRED_DRAIN_HOLES as f64),
+            });
+            for &fi in &cav.face_indices {
+                bump(&mut face_severities, fi, severity);
+            }
+        }
+
+        if !scan.complete {
+            if suction_status == DfmCheckStatus::Pass {
+                suction_status = DfmCheckStatus::Skipped;
+            }
+            if trapped_status == DfmCheckStatus::Pass {
+                trapped_status = DfmCheckStatus::Skipped;
+            }
+            let incomplete = |check: &str| DfmIssue {
+                check: check.into(),
+                severity: FaceSeverity::Warning,
+                message: "cavity scan stopped at its loop-pair budget; suction-cup and trapped-cavity results are incomplete".into(),
+                count: 1,
+                affected_faces: Vec::new(),
+                location_mm: None,
+                measured_value: None,
+                threshold_value: None,
+            };
+            if printer.tech == Tech::Msla {
+                issues.push(incomplete("suction_cups"));
+            }
+            issues.push(incomplete("trapped_cavities"));
+        }
+
+        checks.insert("suction_cups".into(), suction_status);
+        checks.insert("trapped_cavities".into(), trapped_status);
+    }
+
     let printable = !issues.iter().any(|iss| iss.severity == FaceSeverity::Critical);
 
     DfmReport {
@@ -1847,6 +1982,8 @@ pub fn audit_scene(
             "bed_adhesion",
             "clearance",
             "material_and_swaps",
+            "suction_cups",
+            "trapped_cavities",
         ] {
             checks.insert(key.into(), DfmCheckStatus::Skipped);
         }
@@ -3763,17 +3900,17 @@ struct SliceSeg {
 }
 
 #[derive(Clone)]
-struct SliceLoop {
-    pts: Vec<(f64, f64)>,
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    is_hole: bool,
-    face_indices: Vec<usize>,
+pub(crate) struct SliceLoop {
+    pub(crate) pts: Vec<(f64, f64)>,
+    pub(crate) min_x: f64,
+    pub(crate) min_y: f64,
+    pub(crate) max_x: f64,
+    pub(crate) max_y: f64,
+    pub(crate) is_hole: bool,
+    pub(crate) face_indices: Vec<usize>,
 }
 
-fn extract_slice_loops(mesh: &PolyMesh, z: f64) -> Vec<SliceLoop> {
+pub(crate) fn extract_slice_loops(mesh: &PolyMesh, z: f64) -> Vec<SliceLoop> {
     let mut segs: Vec<SliceSeg> = Vec::new();
     for fi in 0..mesh.faces.len() {
         for [ia, ib, ic] in mesh.triangulate_face(fi) {
@@ -3946,7 +4083,7 @@ fn is_left(a: (f64, f64), b: (f64, f64), q: (f64, f64)) -> f64 {
     (b.0 - a.0) * (q.1 - a.1) - (q.0 - a.0) * (b.1 - a.1)
 }
 
-fn winding_number_loop(q: (f64, f64), lp: &SliceLoop) -> i32 {
+pub(crate) fn winding_number_loop(q: (f64, f64), lp: &SliceLoop) -> i32 {
     if q.0 < lp.min_x - 1e-6
         || q.0 > lp.max_x + 1e-6
         || q.1 < lp.min_y - 1e-6
@@ -3978,7 +4115,7 @@ fn point_in_slice_solid(q: (f64, f64), prev_loops: &[SliceLoop]) -> bool {
     w_sum > 0
 }
 
-fn interior_point_of_loop(lp: &SliceLoop) -> Option<(f64, f64)> {
+pub(crate) fn interior_point_of_loop(lp: &SliceLoop) -> Option<(f64, f64)> {
     let y_mid = 0.5 * (lp.min_y + lp.max_y);
     let mut xs = Vec::new();
     let n = lp.pts.len();
@@ -5539,5 +5676,108 @@ p = box(0.010, 0.020, 0.020, at=(0.005, 0.010, 0.010))
             rep_broad_p.issues
         );
         assert_eq!(rep_broad_p.stats.thin_wall_face_count, 0);
+    }
+
+    #[test]
+    fn test_suction_cup_and_trapped_cavity_checks() {
+        use sculta_core::boolean::{boolean_op, BoolOp};
+
+        fn diff(a: &PolyMesh, b: &PolyMesh) -> PolyMesh {
+            boolean_op(a, b, BoolOp::Difference, None, 9).expect("boolean difference")
+        }
+        fn block() -> PolyMesh {
+            let mut m = make_box(40.0, 40.0, 20.0, 1);
+            m.translate(Vec3::new(0.0, 0.0, 10.0));
+            m
+        }
+        fn bore(radius: f64, x: f64, z0: f64, z1: f64) -> PolyMesh {
+            let mut c = make_cylinder(radius, z1 - z0, 24, 2);
+            c.translate(Vec3::new(x, 0.0, 0.5 * (z0 + z1)));
+            c
+        }
+
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        let mars = get_printer("elegoo_mars_5_ultra").unwrap();
+        let resin = get_material("RESIN_STD").unwrap();
+        let fuse = get_printer("formlabs_fuse_1p").unwrap();
+        let pa12 = get_material("SLS_PA12").unwrap();
+
+        let cup = diff(&block(), &bore(6.0, 0.0, 0.0, 12.0));
+        let void = diff(&block(), &bore(6.0, 0.0, 6.0, 14.0));
+
+        // FDM has neither a vat nor a powder bed, so both checks are skipped.
+        let rep_fdm = audit_mesh(&cup, p1s, pla, &DfmOptions::default());
+        assert_eq!(rep_fdm.checks["suction_cups"], DfmCheckStatus::Skipped);
+        assert_eq!(rep_fdm.checks["trapped_cavities"], DfmCheckStatus::Skipped);
+
+        // A pocket open at the bed and closed above is a suction cup on MSLA.
+        let rep_cup = audit_mesh(&cup, mars, resin, &DfmOptions::default());
+        assert_eq!(rep_cup.checks["suction_cups"], DfmCheckStatus::Fail);
+        assert_eq!(rep_cup.checks["trapped_cavities"], DfmCheckStatus::Pass);
+        let issue = rep_cup
+            .issues
+            .iter()
+            .find(|i| i.check == "suction_cups")
+            .expect("suction_cups issue");
+        assert_eq!(issue.severity, FaceSeverity::Critical);
+        assert!(issue.message.contains("suction cup"), "{}", issue.message);
+        assert!(issue.message.contains("3.5 mm"), "{}", issue.message);
+        assert!(!rep_cup.printable);
+
+        // An enclosed void traps resin on MSLA and powder on SLS.
+        let rep_void = audit_mesh(&void, mars, resin, &DfmOptions::default());
+        assert_eq!(rep_void.checks["trapped_cavities"], DfmCheckStatus::Fail);
+        assert_eq!(rep_void.checks["suction_cups"], DfmCheckStatus::Pass);
+        let rep_powder = audit_mesh(&void, fuse, pa12, &DfmOptions::default());
+        assert_eq!(rep_powder.checks["trapped_cavities"], DfmCheckStatus::Fail);
+        assert_eq!(rep_powder.checks["suction_cups"], DfmCheckStatus::Skipped);
+        let powder_issue = rep_powder
+            .issues
+            .iter()
+            .find(|i| i.check == "trapped_cavities")
+            .expect("trapped_cavities issue");
+        assert!(
+            powder_issue.message.contains("5.0 mm"),
+            "{}",
+            powder_issue.message
+        );
+
+        // A powder bed pulls no vacuum, so a cup is not reported there.
+        let rep_cup_sls = audit_mesh(&cup, fuse, pa12, &DfmOptions::default());
+        assert_eq!(rep_cup_sls.checks["suction_cups"], DfmCheckStatus::Skipped);
+        assert!(!rep_cup_sls.issues.iter().any(|i| i.check == "suction_cups"));
+
+        // Two roof vents of 4 mm clear the requirement.
+        let mut vented = diff(&block(), &bore(6.0, 0.0, 0.0, 12.0));
+        vented = diff(&vented, &bore(2.0, -3.0, 11.0, 20.0));
+        vented = diff(&vented, &bore(2.0, 3.0, 11.0, 20.0));
+        let rep_vented = audit_mesh(&vented, mars, resin, &DfmOptions::default());
+        assert_eq!(rep_vented.checks["suction_cups"], DfmCheckStatus::Pass);
+        assert!(!rep_vented.issues.iter().any(|i| i.check == "suction_cups"));
+
+        // A lateral drain is detected but cannot be sized, so the check warns.
+        let mut drained = diff(&block(), &bore(6.0, 0.0, 6.0, 14.0));
+        let mut channel = make_box(20.0, 4.0, 4.0, 3);
+        channel.translate(Vec3::new(10.0, 0.0, 10.0));
+        drained = diff(&drained, &channel);
+        let rep_drained = audit_mesh(&drained, mars, resin, &DfmOptions::default());
+        assert_eq!(rep_drained.checks["trapped_cavities"], DfmCheckStatus::Warn);
+        let drained_issue = rep_drained
+            .issues
+            .iter()
+            .find(|i| i.check == "trapped_cavities")
+            .expect("trapped_cavities issue");
+        assert_eq!(drained_issue.severity, FaceSeverity::Warning);
+        assert!(
+            drained_issue.message.contains("could not be measured"),
+            "{}",
+            drained_issue.message
+        );
+
+        // A clean block has nothing to report.
+        let rep_clean = audit_mesh(&block(), mars, resin, &DfmOptions::default());
+        assert_eq!(rep_clean.checks["suction_cups"], DfmCheckStatus::Pass);
+        assert_eq!(rep_clean.checks["trapped_cavities"], DfmCheckStatus::Pass);
     }
 }

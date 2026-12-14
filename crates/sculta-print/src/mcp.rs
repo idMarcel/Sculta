@@ -21,7 +21,7 @@ pub fn tools_list_json() -> Value {
     json!([
         {
             "name": "print_check",
-            "description": "Audit 3D printability (9 DFM checks) on .sculta/.stl/.obj/.glb or Sculta-Pipe script; optional heatmap PNG.",
+            "description": "Audit 3D printability (11 DFM checks) on .sculta/.stl/.obj/.glb or Sculta-Pipe script; optional heatmap PNG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

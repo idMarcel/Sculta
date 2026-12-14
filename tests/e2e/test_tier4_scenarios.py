@@ -383,6 +383,14 @@ def t4_06() -> None:
             assert rep["printable"] is True, f"{pid}+{mid} unexpectedly unprintable: {rep['issues']}"
             for k in geom_checks:
                 assert rep["checks"][k] == "pass", f"{pid}+{mid} check {k}={rep['checks'][k]}"
+            if ptech == "fdm":
+                assert rep["checks"]["suction_cups"] == "skipped", f"{pid}+{mid}"
+                assert rep["checks"]["trapped_cavities"] == "skipped", f"{pid}+{mid}"
+            else:
+                assert rep["checks"]["trapped_cavities"] == "pass", f"{pid}+{mid}"
+                assert rep["checks"]["suction_cups"] == (
+                    "pass" if ptech == "msla" else "skipped"
+                ), f"{pid}+{mid}"
             expect_warn = (m["requires_enclosure"] and not p["enclosed"]) or (
                 m["requires_hardened_nozzle"] and not p["hardened_nozzle"]
             )
@@ -549,6 +557,8 @@ def t4_11() -> None:
                         "bed_adhesion",
                         "clearance",
                         "material_and_swaps",
+                        "suction_cups",
+                        "trapped_cavities",
                     }
                     if first_check is None:
                         first_check = payload
