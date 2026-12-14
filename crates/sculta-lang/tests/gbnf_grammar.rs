@@ -501,6 +501,11 @@ fn grammar_and_parser_agree_on_comments_strings_and_comprehensions() {
         "xs = [i if i > 2 else 0 for i in range(5) if i != 3]",
         "xs = [i for i in ([0, 1, 2, 3] if true else [1]) if i % 2 == 0]",
         "def sq(x, k=2) = x * k\nr = sq(3)",
+        "r = (1 if true else 0)",
+        "xs = [i for i in [1] if i > 0]",
+        "xs = [i for i in ([1] if true else [2])]",
+        "xs = [i for i in range(3) if i != 1]",
+        "r = not (1 > 2)",
     ] {
         eval_script(&mut Scene::new(), Dialect::Pipe, script)
             .unwrap_or_else(|err| panic!("{script:?}: {err}"));
@@ -518,6 +523,15 @@ fn grammar_and_parser_agree_on_comments_strings_and_comprehensions() {
         "p = box(1, # ignored ; 2, 3)",
         "r = 1 if 2 > 1",
         "r = 1 < 2 < 3",
+        "if = 1",
+        "r = 1 iftrue else 0",
+        "xs = [i for i in [1] if(i > 0)]",
+        "r = (1\n if true\n else 0)",
+        "v = 4 if true else (1",
+        "v = true or",
+        "xs = [i for i in [] if ]",
+        "xs = [i for i in [1] if true else [2]]",
+        "xs = [i for i in [] if false else [2]]",
     ] {
         assert!(eval_script(&mut Scene::new(), Dialect::Pipe, invalid).is_err());
         assert!(stop_point(&grammar, invalid)

@@ -88,7 +88,7 @@ fn conditional_condition_uses_full_logic() {
 
 #[test]
 fn keywords_are_not_identifiers() {
-    assert!(err("if = 3").contains("unexpected"));
+    assert!(run("if = 3").is_err());
     assert!(err("v = and + 1").contains("unexpected"));
 }
 
@@ -307,3 +307,131 @@ fn macro_body_with_string_literal_round_trips() {
     assert!(s.get_part("p").is_ok());
 }
 
+// ---- review regressions (PR-1 follow-up) -----------------------------------
+
+#[test]
+fn persisted_macro_count_is_capped_across_evals() {
+    let mut s = Scene::new();
+    for i in 0..256 {
+        eval(&mut s, &format!("def m{i}() = {i}")).unwrap();
+    }
+    let e = eval(&mut s, "def extra() = 1").unwrap_err();
+    assert!(e.contains("macros"), "{e}");
+    eval(&mut s, "r = m0() + m255()").unwrap();
+    assert_eq!(s.get_scalar("r"), Some(255.0));
+}
+
+#[test]
+fn persisted_macro_bytes_are_capped() {
+    let mut s = Scene::new();
+    let long_body = "1 + ".repeat(2200);
+    let e = eval(&mut s, &format!("def big() = {long_body}1")).unwrap_err();
+    assert!(e.contains("limit"), "{e}");
+    assert!(!s.macros().contains_key("big"));
+
+    let body = "1 + ".repeat(1700);
+    let mut total_err = None;
+    for i in 0..40 {
+        if let Err(e) = eval(&mut s, &format!("def b{i}() = {body}1")) {
+            total_err = Some(e);
+            break;
+        }
+    }
+    let e = total_err.expect("the total byte cap must trip before 40 macros");
+    assert!(e.contains("in total"), "{e}");
+}
+
+#[test]
+fn malformed_skipped_branches_are_errors_and_roll_back() {
+    let mut s = Scene::new();
+    eval(&mut s, "def old() = 7").unwrap();
+    assert!(eval(&mut s, "def old() = 9\nv = 4 if true else (1\np = box(1, 1, 1)").is_err());
+    eval(&mut s, "r = old()").unwrap();
+    assert_eq!(s.get_scalar("r"), Some(7.0));
+    assert!(s.get_part("p").is_err());
+}
+
+#[test]
+fn malformed_skipped_syntax_is_rejected_in_every_position() {
+    for src in [
+        "v = 4 if true else",
+        "v = if false else 3",
+        "v = true or",
+        "v = false and",
+        "v = 4 if true else (]",
+        "v = 1 if false else (2",
+        "xs = [i for i in [] if ]",
+    ] {
+        assert!(run(src).is_err(), "accepted malformed script: {src}");
+    }
+}
+
+#[test]
+fn macro_body_does_not_inherit_the_outer_comprehension_filter() {
+    let mut s = Scene::new();
+    eval(&mut s, "def f() = [1, 2] if true else [2]").unwrap();
+    eval(&mut s, "xs = [i for i in f() if true]\nv = len(xs)").unwrap();
+    assert_eq!(s.get_scalar("v"), Some(2.0));
+}
+
+#[test]
+fn conditional_iterable_is_read_as_a_filter_even_when_empty() {
+    assert!(run("xs = [i for i in [1] if true else [2]]").is_err());
+    assert!(run("xs = [i for i in [] if false else [2]]").is_err());
+    let s = run("xs = [i for i in ([1] if true else [2])]\nv = len(xs)").unwrap();
+    assert_eq!(s.get_scalar("v"), Some(1.0));
+}
+
+#[test]
+fn macro_and_part_with_the_same_name_are_refused() {
+    let mut s = Scene::new();
+    eval(&mut s, "p = box(1, 1, 1)").unwrap();
+    let e = eval(&mut s, "def p() = 2").unwrap_err();
+    assert!(e.contains("same name as an existing part"), "{e}");
+    assert!(s.get_part("p").is_ok());
+
+    let mut s = Scene::new();
+    eval(&mut s, "def q() = 2").unwrap();
+    let e = eval(&mut s, "q = box(1, 1, 1)").unwrap_err();
+    assert!(e.contains("is a macro"), "{e}");
+    eval(&mut s, "del(\"q\")\nq = box(1, 1, 1)").unwrap();
+    assert!(s.get_part("q").is_ok());
+}
+
+#[test]
+fn keywords_need_spaces_on_the_same_line() {
+    assert!(run("r = 1 iftrue else 0").is_err());
+    assert!(run("r = (1)if true else 0").is_err());
+    assert!(run("r = (1\n if true\n else 0)").is_err());
+    assert!(run("r = not(1 > 2)").is_err());
+    assert!(run("r = (1 if true else 0)").is_ok());
+    assert!(run("r = (not 1 > 2)").is_ok());
+}
+
+#[test]
+fn stored_macros_reject_local_names_and_bad_lines() {
+    use sculta_core::scene::StoredMacro;
+    let mut s = Scene::new();
+    let stored = |source: &str, line: usize| StoredMacro {
+        source: source.to_string(),
+        line,
+    };
+    assert!(s.set_macro("_m", stored("def _m() = 2", 1)).is_err());
+    assert!(s.set_macro("f", stored("def f() = 2", usize::MAX)).is_err());
+    assert!(s.set_macro("f", stored("def f() = 2\nmore", 0)).is_err());
+    assert!(s.macros().is_empty());
+    assert!(eval(&mut s, "r = _m()").is_err());
+    s.set_macro("f", stored("def f() = 2", 1)).unwrap();
+    eval(&mut s, "r = f()").unwrap();
+    assert_eq!(s.get_scalar("r"), Some(2.0));
+}
+
+#[test]
+fn macro_errors_keep_their_source_lines_across_evals() {
+    let mut s = Scene::new();
+    let e = eval(&mut s, "def demo() = (\n dummy_name + 3\n)\nv = demo()").unwrap_err();
+    assert!(e.contains("line 2"), "{e}");
+    eval(&mut s, "def demo2() = (\n dummy_name + 3\n)").unwrap();
+    let e = eval(&mut s, "v = demo2()").unwrap_err();
+    assert!(e.contains("line 2"), "{e}");
+}

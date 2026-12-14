@@ -43,6 +43,10 @@ pub enum SceneError {
     OpFailed(String),
     #[error("invariant violation on '{part}': {reason} (auto-rolled back)")]
     InvariantViolation { part: String, reason: String },
+    #[error("invalid macro: {0}")]
+    InvalidMacro(String),
+    #[error("macro limit: {0}")]
+    MacroLimit(String),
 }
 
 #[derive(Debug)]
@@ -142,6 +146,12 @@ impl ContactMesh<'_> {
     }
 }
 
+/// Limits on persisted macros, so a long session cannot grow macro storage without bound.
+pub const MAX_STORED_MACROS: usize = 256;
+pub const MAX_STORED_MACRO_BYTES: usize = 8 * 1024;
+pub const MAX_STORED_MACRO_TOTAL_BYTES: usize = 256 * 1024;
+pub const MAX_STORED_MACRO_LINE: usize = u32::MAX as usize;
+
 /// A persisted `Sculta-Pipe` macro (`def name(...) = ...`). Stored as canonical source text so
 /// `sculta-core` never depends on the language crate; `sculta-lang` re-parses it on each eval.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +171,7 @@ struct SceneSnapshot {
     group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
-    macros: BTreeMap<String, StoredMacro>,
+    macros: BTreeMap<String, Arc<StoredMacro>>,
     consumed_operands: BTreeSet<String>,
     part_order: Vec<String>,
     op_counter: u32,
@@ -209,7 +219,7 @@ pub struct Scene {
     group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
-    macros: BTreeMap<String, StoredMacro>,
+    macros: BTreeMap<String, Arc<StoredMacro>>,
     consumed_operands: BTreeSet<String>,
     /// Live part names in assignment order, newest last.
     part_order: Vec<String>,
@@ -382,8 +392,50 @@ impl Scene {
     }
 
     /// Persist a macro definition (participates in checkpoints, rollbacks, and undo like scalars).
-    pub fn set_macro(&mut self, name: impl Into<String>, stored: StoredMacro) {
-        self.macros.insert(name.into(), stored);
+    /// Rejects names that are not persistable (`_`-prefixed, empty, or not identifiers), malformed
+    /// sources and lines, and anything that exceeds the macro count or byte limits.
+    pub fn set_macro(&mut self, name: impl Into<String>, stored: StoredMacro) -> Result<(), SceneError> {
+        let name = name.into();
+        let name_ok = !name.is_empty()
+            && !name.starts_with('_')
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !name_ok {
+            return Err(SceneError::InvalidMacro(format!(
+                "'{name}' cannot be saved as a macro (names must be identifiers and must not start with '_')"
+            )));
+        }
+        if !stored.source.starts_with("def") || stored.source.len() <= 3 {
+            return Err(SceneError::InvalidMacro(format!(
+                "macro '{name}' has no 'def' source text"
+            )));
+        }
+        if stored.line == 0 || stored.line > MAX_STORED_MACRO_LINE {
+            return Err(SceneError::InvalidMacro(format!(
+                "macro '{name}' has an out-of-range source line {}",
+                stored.line
+            )));
+        }
+        if stored.source.len() > MAX_STORED_MACRO_BYTES {
+            return Err(SceneError::MacroLimit(format!(
+                "macro '{name}' is {} bytes; the limit is {MAX_STORED_MACRO_BYTES}",
+                stored.source.len()
+            )));
+        }
+        let replaced = self.macros.get(&name).map_or(0, |m| m.source.len());
+        if !self.macros.contains_key(&name) && self.macros.len() >= MAX_STORED_MACROS {
+            return Err(SceneError::MacroLimit(format!(
+                "the scene already holds {MAX_STORED_MACROS} macros; del() some before defining '{name}'"
+            )));
+        }
+        let stored_bytes: usize = self.macros.values().map(|m| m.source.len()).sum();
+        if stored_bytes - replaced + stored.source.len() > MAX_STORED_MACRO_TOTAL_BYTES {
+            return Err(SceneError::MacroLimit(format!(
+                "macro source would exceed {MAX_STORED_MACRO_TOTAL_BYTES} bytes in total; del() some macros first"
+            )));
+        }
+        self.macros.insert(name, Arc::new(stored));
+        Ok(())
     }
 
     /// Remove a persisted macro. Returns true when one was removed.
@@ -392,7 +444,7 @@ impl Scene {
     }
 
     /// Borrow all persisted macro definitions on the scene.
-    pub fn macros(&self) -> &BTreeMap<String, StoredMacro> {
+    pub fn macros(&self) -> &BTreeMap<String, Arc<StoredMacro>> {
         &self.macros
     }
 
