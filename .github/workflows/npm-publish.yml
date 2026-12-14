@@ -41,6 +41,6 @@ jobs:
           tarball=$(npm pack --silent)
           SCULTA_TARBALL="$PWD/$tarball" npm test
           echo "TARBALL=$tarball" >> "$GITHUB_ENV"
-      - run: npm publish "$TARBALL" --access public
+      - run: npm publish "$TARBALL" --access public --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
