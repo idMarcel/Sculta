@@ -1,0 +1,14 @@
+name: LRD gamedev
+on:
+  push:
+    branches: ["lrd/**"]
+  pull_request:
+    branches: ["lrd/**"]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release -p sculta-gamedev
