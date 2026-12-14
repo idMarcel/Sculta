@@ -52,11 +52,15 @@ pub struct SectionReport {
     pub bbox_min: [f64; 2],
     pub bbox_max: [f64; 2],
     pub size: [f64; 2],
+    /// The part's z range, given when the plane lies above or below the whole part: an empty
+    /// section there says nothing about the part's shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_z: Option<[f64; 2]>,
 }
 
 impl SectionReport {
     pub fn summary(&self, name: &str) -> String {
-        format!(
+        let mut s = format!(
             "section({name}, z={:.3}): loops={} area={:.4} perim={:.4} xy=[{:.3},{:.3}]..[{:.3},{:.3}] size=[{:.3},{:.3}]",
             self.z,
             self.loops,
@@ -65,7 +69,12 @@ impl SectionReport {
             self.bbox_min[0], self.bbox_min[1],
             self.bbox_max[0], self.bbox_max[1],
             self.size[0], self.size[1],
-        )
+        );
+        if let Some([lo, hi]) = self.part_z {
+            let side = if self.z > hi { "above" } else { "below" };
+            s.push_str(&format!(" (z={:.3} is {side} the part, which spans z={lo:.3}..{hi:.3})", self.z));
+        }
+        s
     }
 }
 
@@ -862,6 +871,7 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
     }
 
     if segs.is_empty() {
+        let outside = mesh_bb.is_valid() && (z < mesh_bb.min.z || z > mesh_bb.max.z);
         return SectionReport {
             z,
             area: 0.0,
@@ -870,6 +880,7 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
             bbox_min: [0.0, 0.0],
             bbox_max: [0.0, 0.0],
             size: [0.0, 0.0],
+            part_z: outside.then_some([mesh_bb.min.z, mesh_bb.max.z]),
         };
     }
 
@@ -936,6 +947,7 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
         bbox_min: [min_x, min_y],
         bbox_max: [max_x, max_y],
         size: [max_x - min_x, max_y - min_y],
+        part_z: None,
     }
 }
 

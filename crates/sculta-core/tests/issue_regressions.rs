@@ -1358,3 +1358,24 @@ fn issue_474_unsupported_scene_exports_name_the_supported_route() {
         assert!(!bytes.is_empty(), "{ext}");
     }
 }
+
+#[test]
+fn a_section_above_or_below_the_part_says_so() {
+    use sculta_core::spatial::section_z;
+    // make_box is centred on the origin: z spans -0.5..0.5.
+    let b = sculta_core::primitives::make_box(1.0, 1.0, 1.0, 1);
+    let above = section_z(&b, 5.0);
+    assert_eq!(above.loops, 0);
+    assert_eq!(above.part_z, Some([-0.5, 0.5]));
+    assert!(
+        above.summary("a").ends_with(" (z=5.000 is above the part, which spans z=-0.500..0.500)"),
+        "{}",
+        above.summary("a")
+    );
+    assert!(section_z(&b, -2.0).summary("a").contains("z=-2.000 is below the part"));
+    // A plane through the part has no such note, and the JSON keeps its old shape there.
+    let through = section_z(&b, 0.0);
+    assert_eq!(through.part_z, None);
+    assert!(!through.summary("a").contains("the part, which spans"));
+    assert!(!serde_json::to_string(&through).unwrap().contains("part_z"));
+}
