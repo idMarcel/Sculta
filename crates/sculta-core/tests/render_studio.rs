@@ -1547,6 +1547,29 @@ fn non_finite_vertices_and_nan_materials_and_huge_emissive_are_handled_safely() 
     )
     .is_err());
 
+    // 1b. Extreme camera ortho_height = 1e-40 overflows finite f64 projections to f32::INFINITY;
+    //     both Fast and Studio modes must reject with Err instead of returning a silent blank PNG.
+    let unit_box = make_box(1.0, 1.0, 1.0, 0);
+    let overflow_cam = Camera {
+        eye: [0.0, -3.0, 0.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        width: 128,
+        height: 128,
+        ortho_height: Some(1e-40),
+        fov_y_degrees: None,
+    };
+    assert!(
+        render_camera_png_bytes_with_quality(&unit_box, &overflow_cam, RenderQuality::Fast)
+            .is_err(),
+        "Fast mode must reject f64->f32 projection overflow"
+    );
+    assert!(
+        render_camera_png_bytes_with_quality(&unit_box, &overflow_cam, RenderQuality::Studio)
+            .is_err(),
+        "Studio mode must reject f64->f32 projection overflow"
+    );
+
     // 2. NaN metallic/roughness/ior must fall back to finite defaults and render visibly (not black NaN).
     let mut nan_mat_box = make_box(1.2, 1.2, 1.2, 0);
     let mid = nan_mat_box.add_material(Material {

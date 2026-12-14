@@ -1399,10 +1399,11 @@ fn render_framebuffer_fast(
                 for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                     let [x, y, d] = frame.project(p);
                     let bd = frame.buffer_depth(d);
-                    if !(x.is_finite() && y.is_finite() && bd.is_finite()) {
+                    let proj = [x as f32, y as f32, bd as f32];
+                    if !proj.iter().all(|v| v.is_finite()) {
                         return Err("cannot render mesh with non-finite projected vertices".into());
                     }
-                    *dst = [x as f32, y as f32, bd as f32];
+                    *dst = proj;
                 }
                 *vp
             } else {
@@ -1436,10 +1437,11 @@ fn render_framebuffer_fast(
                     let sx = cx + (p.dot(cam.right) - u_mid) * scale;
                     let sy = cy - (p.dot(cam.up) - v_mid) * scale;
                     let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
-                    if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
+                    let proj = [sx as f32, sy as f32, sz as f32];
+                    if !proj.iter().all(|v| v.is_finite()) {
                         return Err("cannot render mesh with non-finite projected vertices".into());
                     }
-                    *dst = [sx as f32, sy as f32, sz as f32];
+                    *dst = proj;
                 }
 
                 // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
@@ -2541,12 +2543,13 @@ fn render_framebuffer_studio(
                     for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                         let [x, y, d] = frame.project(p);
                         let bd = frame.buffer_depth(d);
-                        if !(x.is_finite() && y.is_finite() && bd.is_finite()) {
+                        let proj = [x as f32, y as f32, bd as f32];
+                        if !proj.iter().all(|v| v.is_finite()) {
                             return Err(
                                 "cannot render mesh with non-finite projected vertices".into(),
                             );
                         }
-                        *dst = [x as f32, y as f32, bd as f32];
+                        *dst = proj;
                     }
                     *vp
                 } else {
@@ -2585,12 +2588,13 @@ fn render_framebuffer_studio(
                         let sx = cx + (p.dot(cam.right) - u_mid) * scale;
                         let sy = cy - (p.dot(cam.up) - v_mid) * scale;
                         let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
-                        if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
+                        let proj = [sx as f32, sy as f32, sz as f32];
+                        if !proj.iter().all(|v| v.is_finite()) {
                             return Err(
                                 "cannot render mesh with non-finite projected vertices".into(),
                             );
                         }
-                        *dst = [sx as f32, sy as f32, sz as f32];
+                        *dst = proj;
                     }
 
                     let half_u = 0.5 * (u_max - u_min) * scale;
