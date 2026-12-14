@@ -59,16 +59,18 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
 
     let mut face_count = 0;
-    let mut lines = text.lines();
+    let mut lines = text.lines().enumerate();
     let mut continued = String::new();
-    while let Some(line) = lines.next() {
+    while let Some((index, line)) = lines.next() {
+        // Errors name the line a record starts on, counted from 1 as editors do.
+        let at = |msg: String| format!("OBJ line {}: {msg}", index + 1);
         // OBJ records can span physical lines. Only copy records that actually wrap.
         let mut l = obj_line(line);
         continued.clear();
         while let Some(prefix) = l.strip_suffix('\\') {
             continued.push_str(prefix);
             continued.push(' ');
-            l = obj_line(lines.next().ok_or("OBJ unfinished line continuation")?);
+            l = obj_line(lines.next().ok_or_else(|| at("unfinished line continuation".into()))?.1);
         }
         if !continued.is_empty() {
             continued.push_str(l);
@@ -77,11 +79,18 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
         let mut parts = l.split_whitespace();
         let Some(tag) = parts.next() else { continue };
         if tag == "v" {
-            let x: f64 = parts.next().ok_or("OBJ v missing x")?.parse().map_err(|e| format!("OBJ v x: {e}"))?;
-            let y: f64 = parts.next().ok_or("OBJ v missing y")?.parse().map_err(|e| format!("OBJ v y: {e}"))?;
-            let z: f64 = parts.next().ok_or("OBJ v missing z")?.parse().map_err(|e| format!("OBJ v z: {e}"))?;
+            let mut coord = |axis: &str| -> Result<f64, String> {
+                parts
+                    .next()
+                    .ok_or_else(|| at(format!("v missing {axis}")))?
+                    .parse()
+                    .map_err(|e| at(format!("v {axis}: {e}")))
+            };
+            let x = coord("x")?;
+            let y = coord("y")?;
+            let z = coord("z")?;
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return Err("OBJ contains non-finite vertex coordinate".into());
+                return Err(at("non-finite vertex coordinate".into()));
             }
             raw_verts.push(Vec3::new(x, y, z));
         } else if tag == "f" {
@@ -94,20 +103,23 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 if idx_str.is_empty() {
                     continue;
                 }
-                let raw_idx: isize = idx_str.parse().map_err(|e| format!("OBJ face index '{tok}': {e}"))?;
+                let raw_idx: isize = idx_str.parse().map_err(|e| at(format!("face index '{tok}': {e}")))?;
                 let vi = if raw_idx > 0 {
                     (raw_idx - 1) as usize
                 } else if raw_idx < 0 {
                     let abs = raw_idx.unsigned_abs();
                     if abs > raw_verts.len() {
-                        return Err(format!("OBJ negative vertex index {raw_idx} out of range"));
+                        return Err(at(format!("negative vertex index {raw_idx} out of range")));
                     }
                     raw_verts.len() - abs
                 } else {
-                    return Err("OBJ vertex index 0 is invalid".into());
+                    return Err(at("vertex index 0 is invalid".into()));
                 };
                 if vi >= raw_verts.len() {
-                    return Err(format!("OBJ vertex index {raw_idx} out of range"));
+                    return Err(at(format!(
+                        "vertex index {raw_idx} out of range ({} vertices so far)",
+                        raw_verts.len()
+                    )));
                 }
                 raw_face.push(vi);
             }

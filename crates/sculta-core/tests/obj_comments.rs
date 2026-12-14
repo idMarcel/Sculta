@@ -29,3 +29,26 @@ fn rejects_unfinished_obj_continuation() {
     let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 \\\n";
     assert!(read_obj_bytes(obj).is_err());
 }
+
+#[test]
+fn obj_errors_name_the_line_of_the_record() {
+    let error = |obj: &str| read_obj_bytes(obj.as_bytes()).unwrap_err();
+    assert_eq!(
+        error("v 0 0 0\nv 1 0 0\nv 0,5 1 0\nf 1 2 3\n"),
+        "OBJ line 3: v x: invalid float literal"
+    );
+    assert_eq!(
+        error("v 0 0 0\nv 1 0 0\n# a comment\nf 1 2 4\n"),
+        "OBJ line 4: vertex index 4 out of range (2 vertices so far)"
+    );
+    assert_eq!(
+        error("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n"),
+        "OBJ line 4: vertex index 0 is invalid"
+    );
+    assert_eq!(error("v 0 0 \\\n"), "OBJ line 1: unfinished line continuation");
+    // A record continued over two lines is named by the line it starts on.
+    assert_eq!(
+        error("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 \\\n2 x\n"),
+        "OBJ line 4: face index 'x': invalid digit found in string"
+    );
+}
