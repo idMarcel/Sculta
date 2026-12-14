@@ -4,7 +4,7 @@
 //!   1. `eval`    — Execute transactional Sculta-Pipe code; returns compact state & spatial diff
 //!   2. `inspect` — Return scene invariants/tags or a domain topic spec without mutating state
 //!   3. `tx`      — Copy-on-write snapshot control (`checkpoint`, `rollback`, `undo`, `reset`)
-//!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or 4-view `.png`
+//!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`/`.dxf`, `.blend` (via Blender bridge), or 4-view `.png`
 
 use sculta_core::invariants::DisplayVolume;
 use sculta_core::{Scene, SceneError};
@@ -138,7 +138,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
+            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.dxf/.blend/.png (PNGs return inline).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -312,10 +312,10 @@ fn export_single_path(
                 t0.elapsed().as_secs_f64() * 1000.0
             );
             Ok((msg, Some(bytes)))
-        } else if ext == "svg" {
+        } else if ext == "svg" || ext == "dxf" {
             let t0 = Instant::now();
             scene
-                .export_blueprint_svg_scene(&path)
+                .export_blueprint_scene(&path)
                 .map_err(|e| format!("ERR: {e}"))?;
             scene.mark_exported();
             let msg = format!(
@@ -352,10 +352,10 @@ fn export_single_path(
             t0.elapsed().as_secs_f64() * 1000.0
         );
         Ok((msg, Some(bytes)))
-    } else if ext == "svg" {
+    } else if ext == "svg" || ext == "dxf" {
         let t0 = Instant::now();
         scene
-            .export_blueprint_svg(&path, part)
+            .export_blueprint(&path, part)
             .map_err(|e| format!("ERR: {e}"))?;
         scene.mark_exported();
         let msg = format!(
@@ -1256,6 +1256,7 @@ mod tests {
         let p_png = tmp_dir.join("iso.png");
         let p_glb = tmp_dir.join("assembly.glb");
         let p_svg = tmp_dir.join("blueprint.svg");
+        let p_dxf = tmp_dir.join("blueprint.dxf");
         let batch = handle_tool_call(
             &mut scene,
             "export",
@@ -1263,7 +1264,8 @@ mod tests {
                 "paths": [
                     p_png.to_str().unwrap(),
                     p_glb.to_str().unwrap(),
-                    p_svg.to_str().unwrap()
+                    p_svg.to_str().unwrap(),
+                    p_dxf.to_str().unwrap()
                 ],
                 "scene": true,
                 "size": 128,
@@ -1278,7 +1280,10 @@ mod tests {
         assert!(text.contains("drew scene engineering blueprint"), "{text}");
         assert_eq!(content.len(), 2, "expected 1 text + 1 inline PNG image block");
         assert_eq!(content[1]["type"], "image");
-        assert!(p_png.exists() && p_glb.exists() && p_svg.exists());
+        assert!(p_png.exists() && p_glb.exists() && p_svg.exists() && p_dxf.exists());
+        let dxf_text = std::fs::read_to_string(&p_dxf).unwrap();
+        assert!(dxf_text.starts_with("0\nSECTION\n2\nHEADER\n"), "scene DXF header");
+        assert!(dxf_text.trim_end().ends_with("0\nEOF"), "scene DXF must be terminated");
         assert!(!scene.is_stale_since_render());
         assert!(!scene.is_stale_since_export());
 

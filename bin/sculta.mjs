@@ -15,12 +15,12 @@ const VERSION = JSON.parse(
 
 const scriptOptions = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--json] [--critique] [--raw-box] [--scene] [--pivot origin|center|base] [--smooth DEG]";
 const previewOptions = "[--size PX] [--view quad|front|back|right|left|top|iso]";
-const scriptUsage = `${scriptOptions} [--out|-o FILE] [--render PNG] [--draw SVG] ${previewOptions} [file|-]`;
+const scriptUsage = `${scriptOptions} [--out|-o FILE] [--render PNG] [--draw SVG|DXF] ${previewOptions} [file|-]`;
 const commandUsage = new Map([
   ["eval", `sculta eval ${scriptUsage}`],
   ["lint", `sculta lint ${scriptUsage}`],
-  ["render", `sculta render ${scriptOptions} (--out|-o|--render) PNG [--draw SVG] ${previewOptions} [file|-]`],
-  ["draw", `sculta draw ${scriptOptions} (--out|-o|--draw) SVG [--render PNG] ${previewOptions} [file|-]`],
+  ["render", `sculta render ${scriptOptions} (--out|-o|--render) PNG [--draw SVG|DXF] ${previewOptions} [file|-]`],
+  ["draw", `sculta draw ${scriptOptions} (--out|-o|--draw) SVG|DXF [--render PNG] ${previewOptions} [file|-]`],
   ["spec", "sculta spec [--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]"],
   ["mcp", "sculta mcp [--root DIR]... [--log FILE]"],
   ["version", "sculta version | sculta --version | sculta -V"],
@@ -38,7 +38,7 @@ function printHelp() {
       `  --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n` +
       `  --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n` +
       `  --size PX             Preview PNG size in pixels (default: 512)\n` +
-      `  --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n` +
+      `  --draw SVG|DXF        Emit 3-view orthographic blueprint (combine with --scene for full assembly)\n` +
       `  --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n` +
       `  --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n` +
       `  --critique            Run deterministic craftsmanship lint & assembly contact checks\n` +
@@ -194,7 +194,7 @@ async function main() {
     } else if (a === "--render") {
       renderPath = requireVal(args, i++, a, "PNG path");
     } else if (a === "--draw") {
-      drawPath = requireVal(args, i++, a, "SVG path");
+      drawPath = requireVal(args, i++, a, "SVG or DXF path");
     } else if (a === "--size") {
       const raw = requireVal(args, i++, a, "positive pixel integer");
       const parsed = Number.parseInt(raw, 10);
@@ -241,14 +241,18 @@ async function main() {
     usageErr("'sculta render' requires '--out preview.png'");
   }
   if (cmd === "draw" && !drawPath) {
-    usageErr("'sculta draw' requires '--out blueprint.svg'");
+    usageErr("'sculta draw' requires '--out blueprint.svg|.dxf'");
   }
-  // The render path always gets PNG bytes and the draw path always gets SVG, whatever the file is called.
+  // The render path always gets PNG bytes; the draw path gets an SVG or DXF blueprint.
   const requireExt = (flag, p, ext) => {
     if (extname(p).toLowerCase() !== `.${ext}`) usageErr(`${flag} expects a .${ext} path (got '${p}')`);
   };
+  const requireDrawExt = (flag, p) => {
+    const ext = extname(p).toLowerCase();
+    if (ext !== ".svg" && ext !== ".dxf") usageErr(`${flag} expects a .svg or .dxf path (got '${p}')`);
+  };
   if (renderPath) requireExt(cmd === "render" ? "--out" : "--render", renderPath, "png");
-  if (drawPath) requireExt(cmd === "draw" ? "--out" : "--draw", drawPath, "svg");
+  if (drawPath) requireDrawExt(cmd === "draw" ? "--out" : "--draw", drawPath);
 
   let session;
   try {
@@ -271,7 +275,7 @@ async function main() {
     // Ask the engine for its format-specific diagnostic before opening any file.
     // This preserves JSON errors and conversion hints (e.g. FBX via GLB).
     if (outPaths.length > 1) {
-      const supported = new Set(["glb", "obj", "stl", "3mf", "step", "stp", "svg", "png", "blend"]);
+      const supported = new Set(["glb", "obj", "stl", "3mf", "step", "stp", "svg", "dxf", "png", "blend"]);
       for (const path of outPaths) {
         const ext = extname(path).slice(1).toLowerCase();
         if (supported.has(ext)) continue;
@@ -320,8 +324,11 @@ async function main() {
       }
     }
     if (drawPath) {
-      const svgData = exportScene ? session.exportSceneSvg() : session.exportBytes("svg");
-      await writeFile(drawPath, svgData);
+      const isDxf = extname(drawPath).toLowerCase() === ".dxf";
+      const drawData = isDxf
+        ? (exportScene ? session.exportSceneDxf() : session.exportBytes("dxf"))
+        : (exportScene ? session.exportSceneSvg() : session.exportBytes("svg"));
+      await writeFile(drawPath, drawData);
     }
 
     const lintRep = critique ? session.lint({ includeRawBox }) : null;

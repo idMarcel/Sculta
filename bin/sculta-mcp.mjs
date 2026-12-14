@@ -74,7 +74,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "export",
-      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
+      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.dxf/.blend/.png (PNGs return inline).",
       inputSchema: {
         type: "object",
         properties: {
@@ -308,10 +308,10 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
         bytes,
       ];
     }
-    if (ext === "svg") {
+    if (ext === "svg" || ext === "dxf") {
       const t0 = performance.now();
-      const svg = session.exportSceneSvg();
-      await writeFile(p, svg, "utf-8");
+      const blueprint = ext === "dxf" ? session.exportSceneDxf() : session.exportSceneSvg();
+      await writeFile(p, blueprint, "utf-8");
       const ms = performance.now() - t0;
       return [
         `OK drew scene engineering blueprint '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
@@ -345,7 +345,7 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
     await writeFile(p, writtenBytes);
   }
   const ms = performance.now() - t0;
-  if (ext === "svg") {
+  if (ext === "svg" || ext === "dxf") {
     return [`OK drew engineering blueprint '${p}' [${ms.toFixed(2)}ms]`, null];
   }
   const inv = session.invariants(part);

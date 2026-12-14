@@ -12,7 +12,7 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `eval` | Yes | Yes | Evaluate a script from a file path or stdin (`-` or omitted), print observation, and optionally export mesh, PNG, or SVG. |
 | `lint` | Yes | Yes | Evaluate a script and run deterministic Layer A craftsmanship lint + pairwise assembly contact graph. |
 | `render` | Yes | Yes | Evaluate a script and render a software PNG preview (`--out preview.png` required; pass `--scene` for all parts). |
-| `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG blueprint (`--out blueprint.svg` required; pass `--scene` for all parts). |
+| `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG or DXF R12 blueprint (`--out blueprint.svg|dxf` required; pass `--scene` for all parts). |
 | `inspect` | Yes | No | Inspect invariants and features of a mesh file. |
 | `spec` | Yes | Yes | Print the compiled `Sculta-Pipe` or `Sculta-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
 | `mcp` | Separate binary (`sculta-mcp`) | Yes (`sculta mcp` / `sculta-mcp`) | Start the stdio JSON-RPC 2.0 MCP server. |
@@ -35,12 +35,12 @@ Run `sculta spec` for the language reference.
 | `--json` | Disabled | Yes | Yes | Print full `Observation` JSON to stdout instead of compact text. |
 | `--pivot <origin\|center\|base>` | `origin` | Yes | Yes | Default glTF node origin for every part (`.glb`/`.blend`): geometry is written relative to the pivot and the node is translated to it, so world placement is unchanged. `base` is the bottom centre engines expect. A script `pivot(...)` statement or `part \| pivot(...)` overrides it. Part pivots disable mesh deduplication. [Group origins](language-and-formats.md#group-origins-in-scene-glbs) are independent. |
 | `--smooth <deg>` | `35` | Yes | Yes | Auto-smooth angle for parts that never call `smooth()` / `flat()` (`0` = flat). A script `smooth(...)` / `flat()` statement overrides it. |
-| `--scene` | Disabled | Yes | Yes | Export/render/draw ALL named parts together (`.glb`/`.blend` nodes, multi-object `.obj`/`.3mf`, multi-solid `.step`, combined `.stl`, and full-scene `.png`/`.svg`). Without `--scene`, only the last-modified part exports (a stderr `NOTE:` warns when `parts > 1`). |
+| `--scene` | Disabled | Yes | Yes | Export/render/draw ALL named parts together (`.glb`/`.blend` nodes, multi-object `.obj`/`.3mf`, multi-solid `.step`, combined `.stl`, and full-scene `.png`/`.svg`/`.dxf`). Without `--scene`, only the last-modified part exports (a stderr `NOTE:` warns when `parts > 1`). |
 | `--out`, `-o <path>` | None | Yes | Yes | Export mesh (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.blend` via Blender bridge). |
 | `--render <path.png>` | None | Yes | Yes | Render PNG preview alongside `eval`. |
 | `--view <view>` | `quad` | Yes | Yes | Camera view for `--render` / `render`: `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
 | `--size <px>` | `512` | Yes | Yes | Output PNG dimension in pixels (`quad` renders 4-view preview at `size`). |
-| `--draw <path.svg>` | None | Yes | Yes | Emit 3-view orthographic SVG engineering drawing. |
+| `--draw <path.svg|dxf>` | None | Yes | Yes | Emit 3-view orthographic SVG or DXF R12 engineering drawing. |
 | `[file\|-]` | stdin | Yes | Yes | Script file path; reads stdin when omitted or `-`. |
 
 ## `render`, `draw`, and `spec` options
@@ -61,8 +61,8 @@ The default `quad` shows front, right, top and isometric views. When a projected
 
 ### `draw`
 
-- Native: `sculta draw [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] --out blueprint.svg [file|-]`
-- WASM: `sculta draw [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] --out blueprint.svg [file|-]`
+- Native: `sculta draw [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] --out blueprint.svg|dxf [file|-]`
+- WASM: `sculta draw [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] --out blueprint.svg|dxf [file|-]`
 
 ### `spec`
 
@@ -116,6 +116,6 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | In-script `units("mm")` declaration | Yes | Yes | Portable across every runtime surface. |
 | CLI `--unit` / `-u` flag | Yes | Yes | Sets initial unit before evaluating the script. |
 | CLI `--view` single-angle PNG flag | Yes | Yes | Both CLIs support `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
-| `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg` | Yes | Yes | Identical exporters and software rasterizer. |
+| `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg`, `.dxf` | Yes | Yes | Identical exporters and software rasterizer. |
 | `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |
 | Built-in `mcp` subcommand | Separate binary (`sculta-mcp`) | Yes (`sculta mcp`) | Native builds separate `sculta` and `sculta-mcp` binaries. |

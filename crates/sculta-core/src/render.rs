@@ -2143,27 +2143,10 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
-/// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String
-/// (using metres for dimension labels).
-pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<String, String> {
-    render_blueprint_svg_string_with_unit(mesh, title, crate::units::Unit::Meter)
-}
+/// Hard feature edges and smooth silhouette candidates of a blueprint drawing.
+type BlueprintEdges = (Vec<(Vec3, Vec3)>, Vec<(Vec3, Vec3, Vec3, Vec3)>);
 
-/// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String,
-/// labeling dimensions and volume with `unit`.
-pub fn render_blueprint_svg_string_with_unit(
-    mesh: &PolyMesh,
-    title: &str,
-    unit: crate::units::Unit,
-) -> Result<String, String> {
-    let unit_sym = unit.symbol();
-    if mesh.faces.is_empty() || mesh.verts.is_empty() {
-        return Err("cannot draw blueprint of empty mesh".into());
-    }
-    let inv = crate::invariants::MeshInvariants::compute(mesh);
-    let bb = mesh.aabb();
-    let sz = bb.size();
-
+fn blueprint_edges(mesh: &PolyMesh) -> BlueprintEdges {
     // Collect crisp feature edges in deterministic lexicographic order (dihedral > 22 deg or boundary)
     let face_normals: Vec<Vec3> = (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect();
     let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
@@ -2205,6 +2188,95 @@ pub fn render_blueprint_svg_string_with_unit(
         }
         ei = ej;
     }
+    (feature_edges, smooth_edges)
+}
+
+type BlueprintView = (&'static str, OrthoCam, (f64, f64, f64, f64), Option<(f64, f64)>);
+
+fn blueprint_views(sz: Vec3) -> [BlueprintView; 4] {
+    [
+        ("FRONT (X-Z)", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (20.0, 20.0, 580.0, 430.0), Some((sz.x, sz.z))),
+        ("RIGHT (Y-Z)", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (600.0, 20.0, 580.0, 430.0), Some((sz.y, sz.z))),
+        ("TOP (X-Y)", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (20.0, 450.0, 580.0, 430.0), Some((sz.x, sz.y))),
+        ("ISOMETRIC 3/4", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), (600.0, 450.0, 580.0, 340.0), None),
+    ]
+}
+
+/// Page-space projection of one blueprint view (origin top-left, y down, as in the SVG).
+struct BlueprintViewLayout {
+    cam: OrthoCam,
+    cx: f64,
+    cy: f64,
+    scale: f64,
+    u_mid: f64,
+    v_mid: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+impl BlueprintViewLayout {
+    fn project(&self, p: Vec3) -> (f64, f64) {
+        (
+            self.cx + (p.dot(self.cam.right) - self.u_mid) * self.scale,
+            self.cy - (p.dot(self.cam.up) - self.v_mid) * self.scale,
+        )
+    }
+}
+
+fn blueprint_view_layout(
+    verts: &[Vec3],
+    cam: OrthoCam,
+    (vx, vy, vw, vh): (f64, f64, f64, f64),
+    has_dims: bool,
+) -> BlueprintViewLayout {
+    let (u_min, u_max, v_min, v_max, _, _) = project_view_bounds(verts, &cam);
+    let u_mid = 0.5 * (u_min + u_max);
+    let v_mid = 0.5 * (v_min + v_max);
+    let u_span = (u_max - u_min).max(1e-4);
+    let v_span = (v_max - v_min).max(1e-4);
+    let avail_w = if has_dims { vw - 120.0 } else { vw - 50.0 };
+    let avail_h = if has_dims { vh - 105.0 } else { vh - 60.0 };
+    let scale = (avail_w.max(40.0) / u_span).min(avail_h.max(40.0) / v_span);
+    let cx = vx + if has_dims { 0.46 * vw } else { 0.5 * vw };
+    let cy = vy + if has_dims { 0.48 * vh } else { 0.52 * vh };
+    BlueprintViewLayout {
+        cam,
+        cx,
+        cy,
+        scale,
+        u_mid,
+        v_mid,
+        // Dimensions span the whole projected model, not only the lines drawn (#188).
+        min_x: cx + (u_min - u_mid) * scale,
+        max_x: cx + (u_max - u_mid) * scale,
+        min_y: cy - (v_max - v_mid) * scale,
+        max_y: cy - (v_min - v_mid) * scale,
+    }
+}
+
+/// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String
+/// (using metres for dimension labels).
+pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<String, String> {
+    render_blueprint_svg_string_with_unit(mesh, title, crate::units::Unit::Meter)
+}
+
+/// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String,
+/// labeling dimensions and volume with `unit`.
+pub fn render_blueprint_svg_string_with_unit(
+    mesh: &PolyMesh,
+    title: &str,
+    unit: crate::units::Unit,
+) -> Result<String, String> {
+    let unit_sym = unit.symbol();
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("cannot draw blueprint of empty mesh".into());
+    }
+    let inv = crate::invariants::MeshInvariants::compute(mesh);
+    let bb = mesh.aabb();
+    let sz = bb.size();
+    let (feature_edges, smooth_edges) = blueprint_edges(mesh);
 
     let w = 1200.0f64;
     let h = 900.0f64;
@@ -2219,25 +2291,8 @@ pub fn render_blueprint_svg_string_with_unit(
 "##
     ));
 
-    type BlueprintView<'a> = (&'a str, OrthoCam, (f64, f64, f64, f64), Option<(f64, f64)>);
-    let views: [BlueprintView<'_>; 4] = [
-        ("FRONT (X-Z)", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (20.0, 20.0, 580.0, 430.0), Some((sz.x, sz.z))),
-        ("RIGHT (Y-Z)", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (600.0, 20.0, 580.0, 430.0), Some((sz.y, sz.z))),
-        ("TOP (X-Y)", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (20.0, 450.0, 580.0, 430.0), Some((sz.x, sz.y))),
-        ("ISOMETRIC 3/4", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), (600.0, 450.0, 580.0, 340.0), None),
-    ];
-
-    for (label, cam, (vx, vy, vw, vh), dims) in &views {
-        let (u_min, u_max, v_min, v_max, _, _) = project_view_bounds(&mesh.verts, cam);
-        let u_mid = 0.5 * (u_min + u_max);
-        let v_mid = 0.5 * (v_min + v_max);
-        let u_span = (u_max - u_min).max(1e-4);
-        let v_span = (v_max - v_min).max(1e-4);
-        let avail_w = if dims.is_some() { vw - 120.0 } else { vw - 50.0 };
-        let avail_h = if dims.is_some() { vh - 105.0 } else { vh - 60.0 };
-        let scale = (avail_w.max(40.0) / u_span).min(avail_h.max(40.0) / v_span);
-        let cx = vx + if dims.is_some() { 0.46 * vw } else { 0.5 * vw };
-        let cy = vy + if dims.is_some() { 0.48 * vh } else { 0.52 * vh };
+    for (label, cam, (vx, vy, vw, vh), dims) in blueprint_views(sz) {
+        let layout = blueprint_view_layout(&mesh.verts, cam, (vx, vy, vw, vh), dims.is_some());
 
         svg.push_str(&format!(
             r##"<text x="{:.1}" y="{:.1}" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#475569">{label}</text>"##,
@@ -2246,14 +2301,8 @@ pub fn render_blueprint_svg_string_with_unit(
         ));
         svg.push('\n');
 
-        // Dimensions span the whole projected model, not only the lines drawn (#188).
-        let min_x = cx + (u_min - u_mid) * scale;
-        let max_x = cx + (u_max - u_mid) * scale;
-        let min_y = cy - (v_max - v_mid) * scale;
-        let max_y = cy - (v_min - v_mid) * scale;
-
         let silhouette = smooth_edges.iter().filter_map(|&(a, b, n1, n2)| {
-            let (s1, s2) = (n1.dot(cam.fwd), n2.dot(cam.fwd));
+            let (s1, s2) = (n1.dot(layout.cam.fwd), n2.dot(layout.cam.fwd));
             ((s1 > 1e-9 && s2 <= 1e-9) || (s2 > 1e-9 && s1 <= 1e-9) || (s1 < -1e-9 && s2 >= -1e-9) || (s2 < -1e-9 && s1 >= -1e-9))
                 .then_some((a, b))
         });
@@ -2261,10 +2310,8 @@ pub fn render_blueprint_svg_string_with_unit(
 
         svg.push_str(r##"<g stroke="#0f172a" stroke-width="1.35" stroke-linecap="round">"##);
         for &(a, b) in &view_edges {
-            let x0 = cx + (a.dot(cam.right) - u_mid) * scale;
-            let y0 = cy - (a.dot(cam.up) - v_mid) * scale;
-            let x1 = cx + (b.dot(cam.right) - u_mid) * scale;
-            let y1 = cy - (b.dot(cam.up) - v_mid) * scale;
+            let (x0, y0) = layout.project(a);
+            let (x1, y1) = layout.project(b);
             if (x1 - x0).hypot(y1 - y0) > 0.3 {
                 svg.push_str(&format!(
                     r#"<line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#
@@ -2275,26 +2322,32 @@ pub fn render_blueprint_svg_string_with_unit(
 
         // Automatic engineering dimension callouts on orthographic views
         if let Some((dim_h, dim_v)) = dims {
-            if min_x.is_finite() {
-                let dy = max_y + 24.0;
+            if layout.min_x.is_finite() {
+                let dy = layout.max_y + 24.0;
                 svg.push_str(&format!(
                     r##"<g stroke="#2563eb" stroke-width="1.1" fill="#2563eb" font-family="ui-monospace, Menlo, monospace" font-size="12">
-<line x1="{min_x:.1}" y1="{max_y:.1}" x2="{min_x:.1}" y2="{:.1}" stroke-opacity="0.45"/>
-<line x1="{max_x:.1}" y1="{max_y:.1}" x2="{max_x:.1}" y2="{:.1}" stroke-opacity="0.45"/>
-<line x1="{min_x:.1}" y1="{dy:.1}" x2="{max_x:.1}" y2="{dy:.1}" marker-start="url(#arr)" marker-end="url(#arr)"/>
+<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke-opacity="0.45"/>
+<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke-opacity="0.45"/>
+<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" marker-start="url(#arr)" marker-end="url(#arr)"/>
 <text x="{:.1}" y="{:.1}" text-anchor="middle" stroke="none">{dim_h:.3} {unit_sym}</text>
 "##,
-                    dy + 5.0, dy + 5.0, 0.5 * (min_x + max_x), dy + 16.0
+                    layout.min_x, layout.max_y, layout.min_x, dy + 5.0,
+                    layout.max_x, layout.max_y, layout.max_x, dy + 5.0,
+                    layout.min_x, dy, layout.max_x, dy,
+                    0.5 * (layout.min_x + layout.max_x), dy + 16.0
                 ));
-                let dx = max_x + 24.0;
+                let dx = layout.max_x + 24.0;
                 svg.push_str(&format!(
-                    r##"<line x1="{max_x:.1}" y1="{min_y:.1}" x2="{:.1}" y2="{min_y:.1}" stroke-opacity="0.45"/>
-<line x1="{max_x:.1}" y1="{max_y:.1}" x2="{:.1}" y2="{max_y:.1}" stroke-opacity="0.45"/>
-<line x1="{dx:.1}" y1="{min_y:.1}" x2="{dx:.1}" y2="{max_y:.1}" marker-start="url(#arr)" marker-end="url(#arr)"/>
+                    r##"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke-opacity="0.45"/>
+<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke-opacity="0.45"/>
+<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" marker-start="url(#arr)" marker-end="url(#arr)"/>
 <text x="{:.1}" y="{:.1}" stroke="none">{dim_v:.3} {unit_sym}</text>
 </g>
 "##,
-                    dx + 5.0, dx + 5.0, dx + 8.0, 0.5 * (min_y + max_y) + 4.0
+                    layout.max_x, layout.min_y, dx + 5.0, layout.min_y,
+                    layout.max_x, layout.max_y, dx + 5.0, layout.max_y,
+                    dx, layout.min_y, dx, layout.max_y,
+                    dx + 8.0, 0.5 * (layout.min_y + layout.max_y) + 4.0
                 ));
             }
         }
@@ -2321,6 +2374,255 @@ pub fn render_blueprint_svg_string_with_unit(
         sz.x, sz.y, sz.z, inv.volume, inv.genus, inv.verts, inv.faces
     ));
     Ok(svg)
+}
+
+// ---------------------------------------------------------------------------
+// DXF R12 blueprint (#338)
+// ---------------------------------------------------------------------------
+
+/// DXF `$INSUNITS` code for a Sculta model unit.
+fn dxf_insunits(unit: crate::units::Unit) -> u32 {
+    use crate::units::Unit;
+    match unit {
+        Unit::Inch => 1,
+        Unit::Foot => 2,
+        Unit::Millimeter => 4,
+        Unit::Centimeter => 5,
+        Unit::Meter => 6,
+        Unit::Micrometer => 13,
+    }
+}
+
+/// DXF `$MEASUREMENT` code: 1 for metric units, 0 for imperial.
+fn dxf_measurement(unit: crate::units::Unit) -> u32 {
+    use crate::units::Unit;
+    match unit {
+        Unit::Inch | Unit::Foot => 0,
+        _ => 1,
+    }
+}
+
+fn dxf_num(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.4}")
+    } else {
+        "0.0000".to_string()
+    }
+}
+
+fn dxf_line(out: &mut String, layer: &str, x1: f64, y1: f64, x2: f64, y2: f64) {
+    out.push_str(&format!(
+        "0\nLINE\n8\n{layer}\n10\n{}\n20\n{}\n30\n0.0\n11\n{}\n21\n{}\n31\n0.0\n",
+        dxf_num(x1),
+        dxf_num(y1),
+        dxf_num(x2),
+        dxf_num(y2)
+    ));
+}
+
+/// Append a DXF TEXT entity. `anchor` is the DXF horizontal alignment code (0 left, 1 centre, 2 right).
+fn dxf_text(out: &mut String, layer: &str, x: f64, y: f64, height: f64, anchor: u32, text: &str) {
+    let clean: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    out.push_str(&format!(
+        "0\nTEXT\n8\n{layer}\n10\n{}\n20\n{}\n30\n0.0\n40\n{}\n1\n{}\n50\n0.0\n72\n{anchor}\n11\n{}\n21\n{}\n31\n0.0\n",
+        dxf_num(x),
+        dxf_num(y),
+        dxf_num(height),
+        clean,
+        dxf_num(x),
+        dxf_num(y)
+    ));
+}
+
+/// Render a 1200x900 ASCII DXF R12 engineering blueprint (in metres).
+pub fn render_blueprint_dxf_string(mesh: &PolyMesh, title: &str) -> Result<String, String> {
+    render_blueprint_dxf_string_with_unit(mesh, title, crate::units::Unit::Meter)
+}
+
+/// Render a 1200x900 ASCII DXF R12 engineering blueprint, labeling dimensions with `unit`.
+///
+/// The sheet is the same four-view layout as the SVG blueprint, with the model edges on the
+/// `OUTLINE` layer, dimension geometry on `DIM`, annotation text on `TEXT` and the border and
+/// title block on `TITLE`. `$INSUNITS` carries the model unit so CAM and CAD tools open the
+/// drawing at the right scale.
+pub fn render_blueprint_dxf_string_with_unit(
+    mesh: &PolyMesh,
+    title: &str,
+    unit: crate::units::Unit,
+) -> Result<String, String> {
+    let unit_sym = unit.symbol();
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("cannot draw blueprint of empty mesh".into());
+    }
+    let inv = crate::invariants::MeshInvariants::compute(mesh);
+    let bb = mesh.aabb();
+    let sz = bb.size();
+    let (feature_edges, smooth_edges) = blueprint_edges(mesh);
+
+    let w = 1200.0f64;
+    let h = 900.0f64;
+    // DXF is y-up; the blueprint layout is y-down like the SVG, so flip on the way out.
+    let y = |v: f64| h - v;
+    let mut dxf = String::with_capacity(feature_edges.len() * 260 + 8192);
+
+    dxf.push_str("0\nSECTION\n2\nHEADER\n");
+    dxf.push_str("9\n$ACADVER\n1\nAC1009\n");
+    dxf.push_str(&format!("9\n$INSUNITS\n70\n{}\n", dxf_insunits(unit)));
+    dxf.push_str(&format!("9\n$MEASUREMENT\n70\n{}\n", dxf_measurement(unit)));
+    dxf.push_str(&format!(
+        "9\n$EXTMIN\n10\n0.0\n20\n0.0\n30\n0.0\n9\n$EXTMAX\n10\n{}\n20\n{}\n30\n0.0\n",
+        dxf_num(w),
+        dxf_num(h)
+    ));
+    dxf.push_str("0\nENDSEC\n");
+
+    dxf.push_str("0\nSECTION\n2\nTABLES\n");
+    dxf.push_str("0\nTABLE\n2\nLTYPE\n70\n1\n0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0\n0\nENDTAB\n");
+    dxf.push_str("0\nTABLE\n2\nLAYER\n70\n4\n");
+    for (name, color) in [("OUTLINE", 7), ("DIM", 5), ("TEXT", 3), ("TITLE", 1)] {
+        dxf.push_str(&format!(
+            "0\nLAYER\n2\n{name}\n70\n0\n62\n{color}\n6\nCONTINUOUS\n"
+        ));
+    }
+    dxf.push_str("0\nENDTAB\n");
+    dxf.push_str("0\nTABLE\n2\nSTYLE\n70\n1\n0\nSTYLE\n2\nSTANDARD\n70\n0\n40\n0.0\n41\n1.0\n50\n0.0\n71\n0\n42\n0.2\n3\ntxt\n4\n\n0\nENDTAB\n");
+    dxf.push_str("0\nENDSEC\n");
+
+    dxf.push_str("0\nSECTION\n2\nENTITIES\n");
+
+    // Sheet border and view separators.
+    dxf_line(&mut dxf, "TITLE", 20.0, y(20.0), 1180.0, y(20.0));
+    dxf_line(&mut dxf, "TITLE", 1180.0, y(20.0), 1180.0, y(880.0));
+    dxf_line(&mut dxf, "TITLE", 1180.0, y(880.0), 20.0, y(880.0));
+    dxf_line(&mut dxf, "TITLE", 20.0, y(880.0), 20.0, y(20.0));
+    dxf_line(&mut dxf, "TITLE", 600.0, y(20.0), 600.0, y(880.0));
+    dxf_line(&mut dxf, "TITLE", 20.0, y(450.0), 1180.0, y(450.0));
+
+    for (label, cam, (vx, vy, vw, vh), dims) in blueprint_views(sz) {
+        let layout = blueprint_view_layout(&mesh.verts, cam, (vx, vy, vw, vh), dims.is_some());
+        dxf_text(&mut dxf, "TEXT", vx + 16.0, y(vy + 26.0), 13.0, 0, label);
+
+        let silhouette = smooth_edges.iter().filter_map(|&(a, b, n1, n2)| {
+            let (s1, s2) = (n1.dot(layout.cam.fwd), n2.dot(layout.cam.fwd));
+            ((s1 > 1e-9 && s2 <= 1e-9) || (s2 > 1e-9 && s1 <= 1e-9) || (s1 < -1e-9 && s2 >= -1e-9) || (s2 < -1e-9 && s1 >= -1e-9))
+                .then_some((a, b))
+        });
+        for (a, b) in feature_edges.iter().copied().chain(silhouette) {
+            let (x0, y0) = layout.project(a);
+            let (x1, y1) = layout.project(b);
+            if (x1 - x0).hypot(y1 - y0) > 0.3 {
+                dxf_line(&mut dxf, "OUTLINE", x0, y(y0), x1, y(y1));
+            }
+        }
+
+        // Dimension geometry is exploded into lines plus a TEXT label (no associative DIMENSION entities).
+        if let Some((dim_h, dim_v)) = dims {
+            if layout.min_x.is_finite() {
+                let dy = layout.max_y + 24.0;
+                dxf_line(&mut dxf, "DIM", layout.min_x, y(layout.max_y), layout.min_x, y(dy + 5.0));
+                dxf_line(&mut dxf, "DIM", layout.max_x, y(layout.max_y), layout.max_x, y(dy + 5.0));
+                dxf_line(&mut dxf, "DIM", layout.min_x, y(dy), layout.max_x, y(dy));
+                dxf_text(
+                    &mut dxf,
+                    "TEXT",
+                    0.5 * (layout.min_x + layout.max_x),
+                    y(dy + 16.0),
+                    12.0,
+                    1,
+                    &format!("{dim_h:.3} {unit_sym}"),
+                );
+                let dx = layout.max_x + 24.0;
+                dxf_line(&mut dxf, "DIM", layout.max_x, y(layout.min_y), dx + 5.0, y(layout.min_y));
+                dxf_line(&mut dxf, "DIM", layout.max_x, y(layout.max_y), dx + 5.0, y(layout.max_y));
+                dxf_line(&mut dxf, "DIM", dx, y(layout.min_y), dx, y(layout.max_y));
+                dxf_text(
+                    &mut dxf,
+                    "TEXT",
+                    dx + 8.0,
+                    y(0.5 * (layout.min_y + layout.max_y) + 4.0),
+                    12.0,
+                    0,
+                    &format!("{dim_v:.3} {unit_sym}"),
+                );
+            }
+        }
+    }
+
+    // Title block.
+    let wt_str = if inv.watertight && inv.non_manifold_edges == 0 { "WATERTIGHT (NM=0)" } else { "NON-MANIFOLD" };
+    for (x1, y1, x2, y2) in [
+        (615.0, 795.0, 1170.0, 795.0),
+        (1170.0, 795.0, 1170.0, 870.0),
+        (1170.0, 870.0, 615.0, 870.0),
+        (615.0, 870.0, 615.0, 795.0),
+        (615.0, 825.0, 1170.0, 825.0),
+        (900.0, 825.0, 900.0, 870.0),
+    ] {
+        dxf_line(&mut dxf, "TITLE", x1, y(y1), x2, y(y2));
+    }
+    dxf_text(&mut dxf, "TEXT", 628.0, y(815.0), 14.0, 0, &format!("PART: {title}"));
+    dxf_text(
+        &mut dxf,
+        "TEXT",
+        1158.0,
+        y(815.0),
+        12.0,
+        2,
+        &format!("SCULTA v{} CAD", env!("CARGO_PKG_VERSION")),
+    );
+    dxf_text(
+        &mut dxf,
+        "TEXT",
+        628.0,
+        y(844.0),
+        11.0,
+        0,
+        &format!("SIZE: {:.3} x {:.3} x {:.3} {unit_sym}", sz.x, sz.y, sz.z),
+    );
+    dxf_text(
+        &mut dxf,
+        "TEXT",
+        628.0,
+        y(861.0),
+        11.0,
+        0,
+        &format!("VOL:  {:.4} {unit_sym}^3  |  GENUS: {}", inv.volume, inv.genus),
+    );
+    dxf_text(
+        &mut dxf,
+        "TEXT",
+        912.0,
+        y(844.0),
+        11.0,
+        0,
+        &format!("MESH: V={} F={}", inv.verts, inv.faces),
+    );
+    dxf_text(&mut dxf, "TEXT", 912.0, y(861.0), 11.0, 0, wt_str);
+
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    Ok(dxf)
+}
+
+/// Export a DXF R12 blueprint to disk (in metres).
+pub fn write_blueprint_dxf(mesh: &PolyMesh, title: &str, path: &Path) -> Result<(), String> {
+    write_blueprint_dxf_with_unit(mesh, title, path, crate::units::Unit::Meter)
+}
+
+/// Export a DXF R12 blueprint to disk, labeling dimensions with `unit`.
+pub fn write_blueprint_dxf_with_unit(
+    mesh: &PolyMesh,
+    title: &str,
+    path: &Path,
+    unit: crate::units::Unit,
+) -> Result<(), String> {
+    let dxf = render_blueprint_dxf_string_with_unit(mesh, title, unit)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut bw = BufWriter::new(f);
+    bw.write_all(dxf.as_bytes()).map_err(|e| e.to_string())?;
+    bw.flush().map_err(|e| e.to_string())
 }
 
 /// Export a crisp vector 1200x900 orthographic + isometric SVG technical blueprint to disk (in metres).

@@ -241,6 +241,14 @@ fn observed_volume_delta(previous: f64, current: f64) -> f64 {
     }
 }
 
+/// Lowercase extension of a blueprint path, used to pick the SVG or DXF emitter.
+fn blueprint_extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 impl Scene {
     pub fn new() -> Self {
         Self {
@@ -806,6 +814,52 @@ impl Scene {
         let mesh = self.merged_scene_mesh()?;
         crate::render::render_blueprint_svg_string_with_unit(&mesh, "sculta_scene", self.unit)
             .map_err(SceneError::OpFailed)
+    }
+
+    /// Export a 1200x900 engineering DXF R12 blueprint of one part (or the last part).
+    pub fn export_blueprint_dxf(&self, path: &Path, part_opt: Option<&str>) -> Result<(), SceneError> {
+        let mesh = self.merged_mesh(part_opt)?;
+        let title = part_opt
+            .or_else(|| self.last_part_name())
+            .unwrap_or("sculta_part");
+        crate::render::write_blueprint_dxf_with_unit(&mesh, title, path, self.unit)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Export a 1200x900 engineering DXF R12 blueprint of ALL named parts in the scene combined.
+    pub fn export_blueprint_dxf_scene(&self, path: &Path) -> Result<(), SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::write_blueprint_dxf_with_unit(&mesh, "sculta_scene", path, self.unit)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Render a 1200x900 engineering DXF R12 blueprint of ALL named parts in the scene as a String.
+    pub fn export_blueprint_dxf_scene_string(&self) -> Result<String, SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::render_blueprint_dxf_string_with_unit(&mesh, "sculta_scene", self.unit)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Export an engineering blueprint by extension: `.svg` or `.dxf`.
+    pub fn export_blueprint(&self, path: &Path, part_opt: Option<&str>) -> Result<(), SceneError> {
+        match blueprint_extension(path).as_str() {
+            "svg" => self.export_blueprint_svg(path, part_opt),
+            "dxf" => self.export_blueprint_dxf(path, part_opt),
+            other => Err(SceneError::OpFailed(format!(
+                "unsupported blueprint extension '.{other}' (supported: .svg, .dxf)"
+            ))),
+        }
+    }
+
+    /// Export a scene-wide engineering blueprint by extension: `.svg` or `.dxf`.
+    pub fn export_blueprint_scene(&self, path: &Path) -> Result<(), SceneError> {
+        match blueprint_extension(path).as_str() {
+            "svg" => self.export_blueprint_svg_scene(path),
+            "dxf" => self.export_blueprint_dxf_scene(path),
+            other => Err(SceneError::OpFailed(format!(
+                "unsupported blueprint extension '.{other}' (supported: .svg, .dxf)"
+            ))),
+        }
     }
 
     /// Export `mesh` (typically from [`Scene::merged_mesh`]) to in-memory bytes by extension,

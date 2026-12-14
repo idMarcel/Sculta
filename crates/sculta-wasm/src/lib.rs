@@ -548,6 +548,11 @@ pub unsafe extern "C" fn sculta_session_export(
                 sculta_core::render::render_blueprint_svg_string_with_unit(&mesh, title, scene.unit)
                     .map(|svg| svg.into_bytes())
             }
+            "dxf" => {
+                let title = part_opt.as_deref().unwrap_or("SCULTA PART");
+                sculta_core::render::render_blueprint_dxf_string_with_unit(&mesh, title, scene.unit)
+                    .map(|dxf| dxf.into_bytes())
+            }
             other => scene.export_mesh_bytes(&mesh, other),
         };
         match bytes_res {
@@ -822,6 +827,24 @@ pub extern "C" fn sculta_session_export_scene_svg(id: u32) -> u32 {
             Ok(svg) => {
                 scene.mark_exported();
                 s.set_ok_str(svg)
+            }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+/// Render a 1200x900 dimensioned engineering DXF R12 blueprint of all named scene parts combined.
+#[no_mangle]
+pub extern "C" fn sculta_session_export_scene_dxf(id: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        match scene.export_blueprint_dxf_scene_string() {
+            Ok(dxf) => {
+                scene.mark_exported();
+                s.set_ok_str(dxf)
             }
             Err(e) => s.set_err(e.to_string()),
         }

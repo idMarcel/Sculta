@@ -618,12 +618,12 @@ section(flange, 0.0)
     );
   }
 
-  // --render always writes PNG and --draw always writes SVG: a path with another extension exits 2 and writes nothing
+  // --render always writes PNG and --draw writes an SVG or DXF blueprint: a path with another extension exits 2 and writes nothing
   for (const [args, msg, file] of [
     [["eval", "--render", join(tmp, "shot.jpg")], "--render expects a .png path", "shot.jpg"],
-    [["eval", "--draw", join(tmp, "sheet.png")], "--draw expects a .svg path", "sheet.png"],
+    [["eval", "--draw", join(tmp, "sheet.png")], "--draw expects a .svg or .dxf path", "sheet.png"],
     [["render", "--out", join(tmp, "r.jpg")], "--out expects a .png path", "r.jpg"],
-    [["draw", "--out", join(tmp, "d.png")], "--out expects a .svg path", "d.png"],
+    [["draw", "--out", join(tmp, "d.png")], "--out expects a .svg or .dxf path", "d.png"],
   ]) {
     let code = 0;
     let stderr = "";

@@ -202,9 +202,9 @@ export class ScultaSession {
   lint(opts?: { includeRawBox?: boolean }): ScultaLintReport;
   /** Copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, or `reset`. */
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
-  /** Export a part to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, or `.png` bytes. */
+  /** Export a part to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`/`.dxf`, or `.png` bytes. */
   exportBytes(format: ScultaExportFormat, opts?: { part?: string; size?: number; view?: ScultaRenderView | string }): Uint8Array;
-  /** Export all named scene parts as bytes (`.glb` default; also `.obj`, `.3mf`, `.stl`, `.step`, `.svg`, `.png`). */
+  /** Export all named scene parts as bytes (`.glb` default; also `.obj`, `.3mf`, `.stl`, `.step`, `.svg`/`.dxf`, `.png`). */
   exportSceneBytes(format?: ScultaExportFormat): Uint8Array;
   /** Render a studio PNG preview (`quad|front|back|right|left|top|iso`) of all named scene parts combined. */
   exportScenePngBytes(size?: number, view?: ScultaView | string): Uint8Array;
@@ -224,6 +224,8 @@ export class ScultaSession {
   markRendered(): void;
   /** Render a 1200x900 dimensioned SVG blueprint of all named scene parts combined. */
   exportSceneSvg(): string;
+  /** Render a 1200x900 dimensioned DXF R12 blueprint of all named scene parts combined. */
+  exportSceneDxf(): string;
   /** Compute topological & spatial invariants for the current or named part. */
   invariants(part?: string): ScultaInvariants;
   /** Compile (lazily cached) geometric features (planes, bores/bosses, symmetry, wall thickness). */

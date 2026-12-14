@@ -31,13 +31,13 @@ const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|to
 fn command_usage(cmd: &str) -> Option<String> {
     let options = match cmd {
         "eval" | "lint" => format!(
-            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG|DXF] {PREVIEW_OPTIONS} [file|-]"
         ),
         "render" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG|DXF] [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
         ),
         "draw" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render PNG] {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG|DXF [--render PNG] {PREVIEW_OPTIONS} [file|-]"
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
@@ -67,7 +67,7 @@ fn print_help() {
            --size PX             Preview PNG size in pixels (default: 512)\n\
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
                                  and ortho_height or fov_y_degrees)\n\
-           --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
+           --draw SVG|DXF        Emit 3-view orthographic blueprint (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
@@ -574,14 +574,14 @@ fn main() {
         process::exit(2)
     }
     if is_draw_cmd && draw_path.is_none() {
-        eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
+        eprintln!("ERR: `sculta draw` requires `--out blueprint.svg|.dxf`");
         process::exit(2);
     }
     if let Some(ref png) = render_path {
         require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
     }
-    if let Some(ref svg) = draw_path {
-        require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
+    if let Some(ref draw) = draw_path {
+        require_blueprint_extension(if is_draw_cmd { "--out" } else { "--draw" }, draw);
     }
 
     let fail_io = |msg: String| -> ! {
@@ -681,11 +681,11 @@ fn main() {
                     fail_output(format!("export failed: {e}"));
                 }
             }
-            if let Some(ref svg) = draw_path {
+            if let Some(ref draw) = draw_path {
                 let res = if export_scene {
-                    scene.export_blueprint_svg_scene(svg)
+                    scene.export_blueprint_scene(draw)
                 } else {
-                    scene.export_blueprint_svg(svg, None)
+                    scene.export_blueprint(draw, None)
                 };
                 if let Err(e) = res {
                     fail_output(format!("draw failed: {e}"));
@@ -764,6 +764,16 @@ fn main() {
 fn require_extension(flag: &str, path: &Path, ext: &str) {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
         eprintln!("ERR: {flag} expects a .{ext} path (got '{}')", path.display());
+        process::exit(2);
+    }
+}
+
+fn require_blueprint_extension(flag: &str, path: &Path) {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("dxf"))
+    {
+        eprintln!("ERR: {flag} expects a .svg or .dxf path (got '{}')", path.display());
         process::exit(2);
     }
 }

@@ -247,14 +247,14 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     let dir = std::env::temp_dir().join(format!("sculta_render_draw_ext_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
-    // --render always writes PNG and --draw always writes SVG, so any other name is a usage error.
+    // --render always writes PNG and --draw writes an SVG or DXF blueprint, so any other name is a usage error.
     let cases: Vec<(Vec<String>, &str, &str)> = vec![
         (vec!["eval".into(), "--render".into(), p("shot.jpg")], "--render expects a .png path", "shot.jpg"),
         (vec!["eval".into(), "--render".into(), p("shot")], "--render expects a .png path", "shot"),
-        (vec!["eval".into(), "--draw".into(), p("sheet.png")], "--draw expects a .svg path", "sheet.png"),
-        (vec!["eval".into(), "--scene".into(), "--draw".into(), p("scene.pdf")], "--draw expects a .svg path", "scene.pdf"),
+        (vec!["eval".into(), "--draw".into(), p("sheet.png")], "--draw expects a .svg or .dxf path", "sheet.png"),
+        (vec!["eval".into(), "--scene".into(), "--draw".into(), p("scene.pdf")], "--draw expects a .svg or .dxf path", "scene.pdf"),
         (vec!["render".into(), "--out".into(), p("r.jpg")], "--out expects a .png path", "r.jpg"),
-        (vec!["draw".into(), "--out".into(), p("d.png")], "--out expects a .svg path", "d.png"),
+        (vec!["draw".into(), "--out".into(), p("d.png")], "--out expects a .svg or .dxf path", "d.png"),
     ];
     for (args, msg, file) in cases {
         let args: Vec<&str> = args.iter().map(String::as_str).chain(["-"]).collect();
@@ -272,6 +272,11 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(std::fs::read(dir.join("ok.PNG")).unwrap().starts_with(b"\x89PNG"));
     assert!(std::fs::read_to_string(dir.join("ok.Svg")).unwrap().contains("<svg"));
+    // A .dxf draw path is accepted too, in any case.
+    let (code, _, stderr) = run_sculta(&["draw", "--out", &p("ok.Dxf"), "-"], "a = box(1, 1, 1)\n");
+    assert_eq!(code, 0, "stderr={stderr}");
+    let dxf = std::fs::read_to_string(dir.join("ok.Dxf")).unwrap();
+    assert!(dxf.starts_with("0\nSECTION\n2\nHEADER\n"), "expected DXF R12 header");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -305,5 +310,46 @@ fn preview_options_and_dash_prefixed_scripts() {
         assert_eq!(&direct[16..20], &192u32.to_be_bytes());
         assert_eq!(direct, std::fs::read(dir.join("reference.png")).unwrap());
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn draw_writes_svg_and_dxf_blueprints() {
+    let dir = std::env::temp_dir().join(format!("sculta_draw_blueprint_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = "plate = box(2, 1, 0.5)\n";
+
+    // The same sheet is emitted as SVG and as DXF from one script.
+    let svg = dir.join("plate.svg");
+    let (code, stdout, stderr) = run_sculta(&["draw", "--unit", "mm", "--out", svg.to_str().unwrap(), "-"], script);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    assert!(std::fs::read_to_string(&svg).unwrap().starts_with("<svg "));
+
+    let dxf = dir.join("plate.dxf");
+    let (code, stdout, stderr) = run_sculta(&["draw", "--unit", "mm", "--out", dxf.to_str().unwrap(), "-"], script);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let text = std::fs::read_to_string(&dxf).unwrap();
+    assert!(text.starts_with("0\nSECTION\n2\nHEADER\n"), "not a DXF R12 header");
+    assert!(text.contains("$ACADVER\n1\nAC1009\n"), "expected DXF R12");
+    assert!(text.contains("$INSUNITS\n70\n4\n"), "mm units must reach the DXF header");
+    assert!(text.contains("PART: plate"), "part title missing from the title block");
+    assert!(text.trim_end().ends_with("0\nEOF"), "unterminated DXF");
+
+    // `eval --draw` and `--scene` share the same extension dispatch.
+    let scene = dir.join("assembly.dxf");
+    let (code, _, stderr) = run_sculta(
+        &["eval", "--scene", "--draw", scene.to_str().unwrap(), "-"],
+        "base = box(2, 2, 1)\ncap = box(1, 1, 1, at=(0, 0, 1))\n",
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(std::fs::read_to_string(&scene).unwrap().contains("sculta_scene"));
+
+    // Anything that is neither SVG nor DXF is a usage error, before any file is written.
+    let bogus = dir.join("blueprint.txt");
+    let (code, _, stderr) = run_sculta(&["draw", "--out", bogus.to_str().unwrap(), "-"], script);
+    assert_eq!(code, 2, "expected usage error, stderr={stderr}");
+    assert!(stderr.contains(".svg or .dxf"), "stderr={stderr}");
+    assert!(!bogus.exists(), "invalid draw path must not be written");
+
     std::fs::remove_dir_all(dir).unwrap();
 }
