@@ -188,6 +188,34 @@ fn issue_145_closed_stdout_pipe_exits_cleanly_without_panic() {
 }
 
 #[test]
+fn closed_stdout_preserves_eval_exit_status() {
+    for (script, expected) in [
+        ("p = box(1,1,1)", 0),
+        ("p = box(", 1),
+        ("p = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])", 3),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sculta"))
+            .args(["eval", "--strict", "--json", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sculta eval");
+        drop(child.stdout.take().expect("stdout piped"));
+        child
+            .stdin
+            .take()
+            .expect("stdin piped")
+            .write_all(script.as_bytes())
+            .expect("write script");
+        let output = child.wait_with_output().expect("wait for sculta eval");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+}
+
+#[test]
 fn missing_script_serializes_error_in_json_mode() {
     let bin = env!("CARGO_BIN_EXE_sculta");
     let missing = std::env::temp_dir().join(format!(
